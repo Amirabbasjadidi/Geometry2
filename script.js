@@ -1,2780 +1,422 @@
-document.querySelectorAll('.lesson-btn').forEach(button => {
-    button.addEventListener('click', function() {
-        this.classList.add('clicked');
-        setTimeout(() => {
-            this.classList.remove('clicked');
-        }, 500);
+// Canvas colours come from CSS custom properties, so drawings follow the light/dark theme.
+const C = {};
+
+// Animation frames queued by a proof the user has already left are dropped.
+let gen = 0;
+const nativeRAF = window.requestAnimationFrame.bind(window);
+window.requestAnimationFrame = cb => { const g = gen; return nativeRAF(t => g === gen && cb(t)); };
+
+// Hash routes: #l2 = lesson 2 menu, #l2/4 = 5th topic of lesson 2. Gives working back button and shareable links.
+function route() {
+    gen++;
+    const cs = getComputedStyle(document.documentElement);
+    for (const k of ['bg', 'fg', 'accent']) C[k] = cs.getPropertyValue('--canvas-' + k).trim();
+
+    const [, l, t] = location.hash.match(/^#l([1-3])(?:\/(\d+))?$/) || [];
+    const menu = l && document.getElementById('menu-' + l);
+    const topics = menu ? [...menu.querySelectorAll('[data-fn]')] : [];
+    const topic = topics[t];
+    const view = document.getElementById(topic ? 'proof-view' : menu ? menu.id : 'main-menu');
+    document.querySelectorAll('.view').forEach(v => v.hidden = v !== view);
+    const crumbs = [['#', 'خانه']];
+    if (menu) crumbs.push(['#l' + l, menu.querySelector('h2').textContent]);
+    if (topic) {
+        crumbs.push([null, topic.textContent]);
+        document.getElementById('proof-title').textContent = topic.textContent;
+        document.getElementById('proof-count').textContent = `${+t + 1} از ${topics.length}`;
+        const prev = document.getElementById('prev'), next = document.getElementById('next');
+        prev.hidden = t == 0;
+        next.hidden = t == topics.length - 1;
+        prev.href = `#l${l}/${+t - 1}`;
+        next.href = `#l${l}/${+t + 1}`;
+        document.getElementById('back').href = '#l' + l;
+        window[topic.dataset.fn]();
+    }
+    document.getElementById('crumbs').innerHTML = crumbs.map(([h, s], i) =>
+        h && i < crumbs.length - 1 ? `<a href="${h}">${s}</a>` : `<span aria-current="page">${s}</span>`).join('<span aria-hidden="true">›</span>');
+    document.title = (topic ? topic.textContent : menu ? menu.querySelector('h2').textContent : 'فصل اول: دایره') + ' | هندسه ۲';
+    window.scrollTo(0, 0);
+}
+addEventListener('hashchange', route);
+matchMedia('(prefers-color-scheme: dark)').addEventListener('change', route);
+
+// Types text one character at a time; a newer call on the same element cancels the older one.
+function typeText(el, text, speed = 40) {
+    const tok = el.dataset.tok = (+el.dataset.tok || 0) + 1;
+    const chars = [...text];
+    let i = 0;
+    el.textContent = '';
+    (function type() {
+        if (tok != el.dataset.tok || i >= chars.length) return;
+        el.textContent += chars[i++];
+        setTimeout(type, speed);
+    })();
+}
+
+// ---------- Geometry helpers. Angles are in degrees, counter-clockwise, like in the textbook. ----------
+const P = (x, y) => ({ x, y });
+const polar = (o, r, deg) => P(o.x + r * Math.cos(deg * Math.PI / 180), o.y - r * Math.sin(deg * Math.PI / 180));
+const mid = (a, b) => P((a.x + b.x) / 2, (a.y + b.y) / 2);
+const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+const ang = (o, p) => (Math.atan2(o.y - p.y, p.x - o.x) * 180 / Math.PI + 360) % 360;
+function foot(p, a, b) { // foot of the perpendicular from p to line ab
+    const dx = b.x - a.x, dy = b.y - a.y, t = ((p.x - a.x) * dx + (p.y - a.y) * dy) / (dx * dx + dy * dy);
+    return P(a.x + t * dx, a.y + t * dy);
+}
+function inter(a, b, c, d) { // intersection of lines ab and cd
+    const den = (a.x - b.x) * (c.y - d.y) - (a.y - b.y) * (c.x - d.x);
+    const t = ((a.x - c.x) * (c.y - d.y) - (a.y - c.y) * (c.x - d.x)) / den;
+    return P(a.x + t * (b.x - a.x), a.y + t * (b.y - a.y));
+}
+function hits(f, x, o, r) { // [near, far] points where the line from f through x cuts circle (o, r)
+    const dx = x.x - f.x, dy = x.y - f.y, fx = f.x - o.x, fy = f.y - o.y;
+    const a = dx * dx + dy * dy, b = 2 * (fx * dx + fy * dy), c = fx * fx + fy * fy - r * r, s = Math.sqrt(b * b - 4 * a * c);
+    return [(-b - s) / (2 * a), (-b + s) / (2 * a)].map(t => P(f.x + t * dx, f.y + t * dy));
+}
+// common tangents of two circles: two [T, T′] pairs (external, or internal when `internal`)
+function tangents(o1, r1, o2, r2, internal) {
+    const d = dist(o1, o2), k = internal ? -1 : 1, c = (r1 - k * r2) / d, s = Math.sqrt(1 - c * c);
+    const ux = (o2.x - o1.x) / d, uy = (o2.y - o1.y) / d;
+    return [1, -1].map(g => {
+        const nx = ux * c - g * uy * s, ny = uy * c + g * ux * s;
+        return [P(o1.x + r1 * nx, o1.y + r1 * ny), P(o2.x + k * r2 * nx, o2.y + k * r2 * ny)];
     });
+}
+// segment ab grown by `len` px at both ends
+function extend(a, b, len) {
+    const d = dist(a, b), ux = (b.x - a.x) / d * len, uy = (b.y - a.y) / d * len;
+    return [P(a.x - ux, a.y - uy), P(b.x + ux, b.y + uy)];
+}
+// polygon whose sides touch circle (O, r) at the angles ts (ascending, gaps < 180°)
+const tangentPolygon = (O, r, ts) => ts.map((a, i) => {
+    const h = ((ts[(i + 1) % ts.length] - a + 360) % 360) / 2;
+    return polar(O, r / Math.cos(h * Math.PI / 180), a + h);
 });
 
-function showIncompleteAlert() {
-    alert("متاسفانه این بخش تکمیل نشده.بعدا دوباره تلاش کنید");
-}
+// ---------- Scene steps ----------
+const seg = (a, b, o = {}) => ({ a, b, ...o });
+const circ = (o, r, opt = {}) => ({ o, r, ...opt });
+const arc = (o, r, from, to) => { // highlighted arc, counter-clockwise from point `from` to point `to`
+    const f = ang(o, from), t = ang(o, to);
+    return circ(o, r, { from: f, to: t > f ? t : t + 360, c: 'accent', w: 4 });
+};
+const line = (a, b, len, o) => seg(...extend(a, b, len), o);
+const poly = (pts, opt) => pts.map((p, i) => seg(p, pts[(i + 1) % pts.length], opt));
+const dots = (...pts) => pts.map(dot => ({ dot }));
+const lab = (t, p) => ({ t, p });
+// each label sits 18px further from `from` (usually the figure's centre) than its point
+const labels = (map, from) => Object.entries(map).map(([t, p]) => {
+    const d = dist(p, from) || 1;
+    return lab(t, P(p.x + (p.x - from.x) / d * 18, p.y + (p.y - from.y) / d * 18));
+});
 
-function showMenu(menuNumber) {
-    document.getElementById('main-menu').style.display = 'none';
-
-    document.getElementById(`menu-${menuNumber}`).style.display = 'flex';
-}
-
-function showMainMenu() {
-    document.querySelectorAll('.submenu').forEach(menu => {
-        menu.style.display = 'none';
-    });
-
-    document.getElementById('main-menu').style.display = 'flex';
-}
-
-function goBackToMenu1() {
-    document.getElementById('proof-section').style.display = 'none';
-    document.getElementById('menu-1').style.display = 'flex';
-}
-
-function typeText(element, text, speed = 50) {
-    element.innerHTML = '';
-    let index = 0;
-
-    const lines = text.split('<br>');
-    let lineIndex = 0;
-
-    function type() {
-        if (lineIndex < lines.length) {
-            const line = lines[lineIndex];
-            if (index < line.length) {
-
-                element.innerHTML += line[index];
-                index++;
-                setTimeout(type, speed);
-            } else {
-                element.innerHTML += '<br>';
-                lineIndex++;
-                index = 0;
-                setTimeout(type, speed);
-            }
+// Draws the steps one after another, then types the proof.
+function scene(steps, text) {
+    const ctx = document.getElementById('canvas').getContext('2d');
+    steps = steps.flat(2);
+    ctx.setLineDash([]);
+    ctx.fillStyle = C.bg;
+    ctx.fillRect(0, 0, 400, 400);
+    ctx.font = '20px Estedad';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    let i = 0;
+    (function next() {
+        const s = steps[i++];
+        // LRM keeps a leading ∠ / ∿ / √ attached to the formula it starts when the line is Persian
+        if (!s) return typeText(document.getElementById('proof'), text.replace(/[∠∿√](?=[A-Za-z(])/g, '‎$&'));
+        ctx.strokeStyle = ctx.fillStyle = C[s.c || (s.t || s.dot ? 'accent' : 'fg')];
+        ctx.setLineDash(s.dash ? [5, 5] : []);
+        ctx.lineWidth = s.w || 2;
+        if (s.t) {
+            ctx.fillText(s.t, s.p.x, s.p.y);
+            return next();
         }
-    }
-
-    type();
-}
-
-function drawCentralAngle() {
-    const canvas = document.getElementById('canvas');
-    const ctx = canvas.getContext('2d');
-
-    ctx.clearRect(0, 0, canvas.width, canvas.height);
-    ctx.fillStyle = '#000';
-    ctx.fillRect(0, 0, canvas.width, canvas.height);
-    ctx.strokeStyle = '#fff';
-    ctx.lineWidth = 2;
-
-    const centerX = canvas.width / 2;
-    const centerY = canvas.height / 2;
-    const radius = 100;
-
-    let angleA, angleB;
-    do {
-        angleA = Math.random() * Math.PI * 2;
-        angleB = Math.random() * Math.PI * 2;
-    } while (Math.abs(angleA - angleB) < 0.5);
-
-    const ax = centerX + radius * Math.cos(angleA);
-    const ay = centerY + radius * Math.sin(angleA);
-    const bx = centerX + radius * Math.cos(angleB);
-    const by = centerY + radius * Math.sin(angleB);
-
-    let circleProgress = 0;
-    function drawCircle() {
-        ctx.beginPath();
-        ctx.arc(centerX, centerY, radius, 0, circleProgress * 2 * Math.PI * 2);
-        ctx.stroke();
-        circleProgress += 0.01;
-        if (circleProgress <= 1) {
-            requestAnimationFrame(drawCircle);
-        } else {
-            drawRadiusA();
-        }
-    }
-
-    let radiusAProgress = 0;
-    function drawRadiusA() {
-        ctx.beginPath();
-        ctx.moveTo(centerX, centerY);
-        ctx.lineTo(centerX + radiusAProgress * (ax - centerX), centerY + radiusAProgress * (ay - centerY));
-        ctx.stroke();
-        radiusAProgress += 0.02;
-        if (radiusAProgress <= 1) {
-            requestAnimationFrame(drawRadiusA);
-        } else {
-            drawRadiusB();
-        }
-    }
-
-    let radiusBProgress = 0;
-    function drawRadiusB() {
-        ctx.beginPath();
-        ctx.moveTo(centerX, centerY);
-        ctx.lineTo(centerX + radiusBProgress * (bx - centerX), centerY + radiusBProgress * (by - centerY));
-        ctx.stroke();
-        radiusBProgress += 0.02;
-        if (radiusBProgress <= 1) {
-            requestAnimationFrame(drawRadiusB);
-        } else {
-            labelPoints();
-        }
-    }
-
-    function labelPoints() {
-        ctx.fillStyle = '#ff8000';
-        ctx.font = '20px Estedad';
-        ctx.fillText('O', centerX - 10, centerY - 10);
-        ctx.fillText('A', ax + 10, ay + 10);
-        ctx.fillText('B', bx + 10, by + 10);
+        if (s.dot) {
             ctx.beginPath();
-        ctx.arc(centerX, centerY, 5, 0, Math.PI * 2);
-        ctx.fillStyle = '#ff8000';
-        ctx.fill();
-        const proof = document.getElementById('proof');
-        const text = '∠O = ∿AB';
-        typeText(proof, text, 50);
-    }
-
-
-    drawCircle();
+            ctx.arc(s.dot.x, s.dot.y, 4, 0, Math.PI * 2);
+            ctx.fill();
+            return next();
+        }
+        const a0 = -(s.from || 0) * Math.PI / 180, a1 = -(s.to ?? 360) * Math.PI / 180;
+        let p = 0;
+        (function tick() {
+            p = Math.min(p + (s.r ? 0.03 : 0.08), 1);
+            ctx.beginPath();
+            if (s.r) ctx.arc(s.o.x, s.o.y, s.r, a0, a0 + p * (a1 - a0), true);
+            else { ctx.moveTo(s.a.x, s.a.y); ctx.lineTo(s.a.x + p * (s.b.x - s.a.x), s.a.y + p * (s.b.y - s.a.y)); }
+            ctx.stroke();
+            p < 1 ? requestAnimationFrame(tick) : next();
+        })();
+    })();
 }
 
-function showCentralAngle() {
-    document.getElementById('menu-1').style.display = 'none';
-    document.getElementById('proof-section').style.display = 'block';
-    document.getElementById('proof').innerHTML = '';
+const O = P(200, 200);
+const center = (o = O, name = 'O') => [dots(o), lab(name, P(o.x, o.y + 22))];
 
-    drawCentralAngle();
+// ---------- Lesson 1 ----------
+function showCentralAngle() {
+    const R = 140, A = polar(O, R, 20), B = polar(O, R, 120);
+    scene([
+        circ(O, R), seg(O, A), seg(O, B), arc(O, R, A, B),
+        center(), labels({ A, B }, O),
+    ], '∠AOB = ∿AB\nاندازه زاویه مرکزی با کمان روبه‌رویش برابر است.');
 }
 
 function showInscribedAngle() {
-    document.getElementById('menu-1').style.display = 'none';
-    document.getElementById('proof-section').style.display = 'block';
-    document.getElementById('proof').innerHTML = '';
-
-    drawInscribedAngle();
-}
-
-function drawInscribedAngle() {
-    const canvas = document.getElementById('canvas');
-    const ctx = canvas.getContext('2d');
-
-    ctx.clearRect(0, 0, canvas.width, canvas.height);
-    ctx.fillStyle = '#000';
-    ctx.fillRect(0, 0, canvas.width, canvas.height);
-    ctx.strokeStyle = '#fff';
-    ctx.lineWidth = 2;
-
-    const centerX = canvas.width / 2;
-    const centerY = canvas.height / 2;
-    const radius = 100;
-
-    const angleM = Math.random() * Math.PI * 2;
-    const minAngleDifference = Math.PI / 2;
-    let angleA = angleM + Math.random() * (Math.PI - minAngleDifference) + minAngleDifference;
-    let angleB = angleM - Math.random() * (Math.PI - minAngleDifference) - minAngleDifference;
-
-    const Mx = centerX + radius * Math.cos(angleM);
-    const My = centerY + radius * Math.sin(angleM);
-    const Ax = centerX + radius * Math.cos(angleA);
-    const Ay = centerY + radius * Math.sin(angleA);
-    const Bx = centerX + radius * Math.cos(angleB);
-    const By = centerY + radius * Math.sin(angleB);
-
-    let circleProgress = 0;
-
-    function drawCircle() {
-        ctx.beginPath();
-        ctx.arc(centerX, centerY, radius, 0, circleProgress * 3 * Math.PI);
-        ctx.stroke();
-        circleProgress += 0.01;
-        if (circleProgress <= 1) {
-            requestAnimationFrame(drawCircle);
-        } else {
-            drawLineMA();
-        }
-    }
-
-    let lineMAProgress = 0;
-
-    function drawLineMA() {
-        ctx.beginPath();
-        ctx.moveTo(Mx, My);
-        ctx.lineTo(Mx + lineMAProgress * (Ax - Mx), My + lineMAProgress * (Ay - My));
-        ctx.stroke();
-        lineMAProgress += 0.02;
-        if (lineMAProgress <= 1) {
-            requestAnimationFrame(drawLineMA);
-        } else {
-            drawLineMB();
-        }
-    }
-
-    let lineMBProgress = 0;
-
-    function drawLineMB() {
-        ctx.beginPath();
-        ctx.moveTo(Mx, My);
-        ctx.lineTo(Mx + lineMBProgress * (Bx - Mx), My + lineMBProgress * (By - My));
-        ctx.stroke();
-        lineMBProgress += 0.02;
-        if (lineMBProgress <= 1) {
-            requestAnimationFrame(drawLineMB);
-        } else {
-            labelPoints();
-        }
-    }
-
-    function labelPoints() {
-        ctx.fillStyle = '#ff8000';
-        ctx.font = '20px Estedad';
-        ctx.fillText('M', Mx + 10, My + 10);
-        ctx.fillText('A', Ax + 10, Ay + 10);
-        ctx.fillText('B', Bx + 10, By + 10);
-
-        ctx.beginPath();
-        ctx.arc(centerX, centerY, 5, 0, Math.PI * 2);
-        ctx.fillStyle = '#ff8000';
-        ctx.fill();
-        ctx.fillText('O', centerX - 10, centerY - 10);
-
-        const proof = document.getElementById('proof');
-        const text = '∠M = ∿AB/2';
-        typeText(proof, text, 50);
-    }
-
-    drawCircle();
+    const R = 140, M = polar(O, R, 250), A = polar(O, R, 30), B = polar(O, R, 150);
+    scene([
+        circ(O, R), seg(M, A), seg(M, B), arc(O, R, A, B),
+        center(), labels({ M, A, B }, O),
+    ], '∠M = ∿AB / 2\nاندازه زاویه محاطی نصف کمان روبه‌رویش است.');
 }
 
 function showTangentAngle() {
-    document.getElementById('menu-1').style.display = 'none';
-    document.getElementById('proof-section').style.display = 'block';
-    document.getElementById('proof').innerHTML = '';
-
-    drawTangentAngle();
-}
-
-function drawTangentAngle() {
-    const canvas = document.getElementById('canvas');
-    const ctx = canvas.getContext('2d');
-
-    ctx.clearRect(0, 0, canvas.width, canvas.height);
-    ctx.fillStyle = '#000';
-    ctx.fillRect(0, 0, canvas.width, canvas.height);
-    ctx.strokeStyle = '#fff';
-    ctx.lineWidth = 2;
-
-    const centerX = canvas.width / 2;
-    const centerY = canvas.height / 2;
-    const radius = 100;
-
-    let angleN = Math.random() * Math.PI * 2;
-    let angleA;
-    const minAngleDifference = Math.PI / 6;
-
-    const minDistance = radius * Math.sin(minAngleDifference);
-
-    do {
-        angleA = Math.random() * Math.PI * 2;
-    } while (Math.abs(angleA - angleN) < minAngleDifference ||
-             distanceBetweenAngles(angleA, angleN, radius) < minDistance);
-
-    const Nx = centerX + radius * Math.cos(angleN);
-    const Ny = centerY + radius * Math.sin(angleN);
-    const Ax = centerX + radius * Math.cos(angleA);
-    const Ay = centerY + radius * Math.sin(angleA);
-
-    let circleProgress = 0;
-
-    function drawCircle() {
-        ctx.beginPath();
-        ctx.arc(centerX, centerY, radius, 0, circleProgress * 3 * Math.PI);
-        ctx.stroke();
-        circleProgress += 0.01;
-        if (circleProgress <= 1) {
-            requestAnimationFrame(drawCircle);
-        } else {
-            drawLineNA();
-        }
-    }
-
-    let lineNAProgress = 0;
-
-    function drawLineNA() {
-        ctx.beginPath();
-        ctx.moveTo(Nx, Ny);
-        ctx.lineTo(Nx + lineNAProgress * (Ax - Nx), Ny + lineNAProgress * (Ay - Ny));
-        ctx.stroke();
-        lineNAProgress += 0.02;
-        if (lineNAProgress <= 1) {
-            requestAnimationFrame(drawLineNA);
-        } else {
-            drawTangentAtN();
-        }
-    }
-
-    let tangentProgress = 0;
-
-    function drawTangentAtN() {
-        const tangentSlope = -(Nx - centerX) / (Ny - centerY);
-        const tangentLength = 200;
-
-        const Tx1 = Nx - tangentLength * Math.cos(Math.atan(tangentSlope));
-        const Ty1 = Ny - tangentLength * Math.sin(Math.atan(tangentSlope));
-        const Tx2 = Nx + tangentLength * Math.cos(Math.atan(tangentSlope));
-        const Ty2 = Ny + tangentLength * Math.sin(Math.atan(tangentSlope));
-
-        ctx.beginPath();
-        ctx.moveTo(Tx1, Ty1);
-        ctx.lineTo(Tx1 + tangentProgress * (Tx2 - Tx1), Ty1 + tangentProgress * (Ty2 - Ty1));
-        ctx.stroke();
-        tangentProgress += 0.02;
-        if (tangentProgress <= 1) {
-            requestAnimationFrame(drawTangentAtN);
-        } else {
-            labelPoints();
-        }
-    }
-
-    function labelPoints() {
-        ctx.fillStyle = '#ff8000';
-        ctx.font = '20px Estedad';
-        ctx.fillText('N', Nx + 10, Ny + 10);
-        ctx.fillText('A', Ax + 10, Ay + 10);
-
-        ctx.beginPath();
-        ctx.arc(centerX, centerY, 5, 0, Math.PI * 2);
-        ctx.fillStyle = '#ff8000';
-        ctx.fill();
-        ctx.fillText('O', centerX - 10, centerY - 10);
-
-        const proof = document.getElementById('proof');
-        const text = '∠N = ∿AN/2';
-        typeText(proof, text, 50);
-    }
-
-    function distanceBetweenAngles(angle1, angle2, radius) {
-        const x1 = radius * Math.cos(angle1);
-        const y1 = radius * Math.sin(angle1);
-        const x2 = radius * Math.cos(angle2);
-        const y2 = radius * Math.sin(angle2);
-        return Math.sqrt((x2 - x1) ** 2 + (y2 - y1) ** 2);
-    }
-
-    drawCircle();
+    const R = 140, N = polar(O, R, 270), A = polar(O, R, 40);
+    scene([
+        circ(O, R), line(P(N.x - 1, N.y), P(N.x + 1, N.y), 150), seg(N, A), arc(O, R, N, A),
+        center(), labels({ N, A }, O),
+    ], '∠N = ∿AN / 2\nاندازه زاویه ظلی نصف کمان روبه‌رویش است.');
 }
 
 function showInternalAngle() {
-    document.getElementById('menu-1').style.display = 'none';
-    document.getElementById('proof-section').style.display = 'block';
-    document.getElementById('proof').innerHTML = '';
-
-    drawInternalAngle();
-}
-
-function drawInternalAngle() {
-    const canvas = document.getElementById('canvas');
-    const ctx = canvas.getContext('2d');
-
-    ctx.clearRect(0, 0, canvas.width, canvas.height);
-    ctx.fillStyle = '#000';
-    ctx.fillRect(0, 0, canvas.width, canvas.height);
-    ctx.strokeStyle = '#fff';
-    ctx.lineWidth = 2;
-
-    const centerX = canvas.width / 2;
-    const centerY = canvas.height / 2;
-    const radius = 100;
-
-    const angleA = Math.random() * Math.PI * 2;
-    const angleC = angleA + Math.PI;
-    const minDistanceFromCenter = Math.PI / 4;
-
-    let angleB = angleA + minDistanceFromCenter + (Math.random() * Math.PI / 3);
-    if (angleB >= 2 * Math.PI) angleB -= 2 * Math.PI;
-
-    let angleD = angleC + minDistanceFromCenter + (Math.random() * Math.PI / 3);
-    if (angleD >= 2 * Math.PI) angleD -= 2 * Math.PI;
-
-    const Ax = centerX + radius * Math.cos(angleA);
-    const Ay = centerY + radius * Math.sin(angleA);
-    const Bx = centerX + radius * Math.cos(angleB);
-    const By = centerY + radius * Math.sin(angleB);
-    const Cx = centerX + radius * Math.cos(angleC);
-    const Cy = centerY + radius * Math.sin(angleC);
-    const Dx = centerX + radius * Math.cos(angleD);
-    const Dy = centerY + radius * Math.sin(angleD);
-
-    let circleProgress = 0;
-
-    function drawCircle() {
-        ctx.beginPath();
-        ctx.arc(centerX, centerY, radius, 0, circleProgress * 3 * Math.PI);
-        ctx.stroke();
-        circleProgress += 0.01;
-        if (circleProgress <= 1) {
-            requestAnimationFrame(drawCircle);
-        } else {
-            drawLineAC();
-        }
-    }
-
-    let lineACProgress = 0;
-
-    function drawLineAC() {
-        ctx.beginPath();
-        ctx.moveTo(Ax, Ay);
-        ctx.lineTo(Ax + lineACProgress * (Cx - Ax), Ay + lineACProgress * (Cy - Ay));
-        ctx.stroke();
-        lineACProgress += 0.02;
-        if (lineACProgress <= 1) {
-            requestAnimationFrame(drawLineAC);
-        } else {
-            drawLineBD();
-        }
-    }
-
-    let lineBDProgress = 0;
-
-    function drawLineBD() {
-        ctx.beginPath();
-        ctx.moveTo(Bx, By);
-        ctx.lineTo(Bx + lineBDProgress * (Dx - Bx), By + lineBDProgress * (Dy - By));
-        ctx.stroke();
-        lineBDProgress += 0.02;
-        if (lineBDProgress <= 1) {
-            requestAnimationFrame(drawLineBD);
-        } else {
-            drawIntersectionAndLabel();
-        }
-    }
-
-    function drawIntersectionAndLabel() {
-        const denominator = (Ax - Cx) * (By - Dy) - (Ay - Cy) * (Bx - Dx);
-        if (denominator !== 0) {
-            const t = ((Ax - Dx) * (By - Dy) - (Ay - Dy) * (Bx - Dx)) / denominator;
-            const intersectionX = Ax + t * (Cx - Ax);
-            const intersectionY = Ay + t * (Cy - Ay);
-
-            ctx.beginPath();
-            ctx.arc(intersectionX, intersectionY, 5, 0, Math.PI * 2);
-            ctx.fillStyle = '#ff8000';
-            ctx.fill();
-            ctx.fillText('P', intersectionX + 10, intersectionY + 10);
-
-            ctx.fillStyle = '#ff8000';
-            ctx.font = '20px Estedad';
-            ctx.fillText('A', Ax + 10, Ay + 10);
-            ctx.fillText('B', Bx + 10, By + 10);
-            ctx.fillText('C', Cx + 10, Cy + 10);
-            ctx.fillText('D', Dx + 10, Dy + 10);
-
-            ctx.beginPath();
-            ctx.arc(centerX, centerY, 5, 0, Math.PI * 2);
-            ctx.fillStyle = '#ff8000';
-            ctx.fill();
-            ctx.fillText('O', centerX - 10, centerY - 10);
-
-            const proof = document.getElementById('proof');
-            const text = `∠P1 = (∿AB + ∿CD) / 2<br>∠P2 = (∿BC + ∿AD) / 2`;
-            typeText(proof, text, 50);
-        }
-    }
-
-    drawCircle();
+    const R = 140, [A, B, Cc, D] = [150, 60, 300, 220].map(a => polar(O, R, a)), M = inter(A, Cc, B, D);
+    scene([
+        circ(O, R), seg(A, Cc), seg(B, D), arc(O, R, B, A), arc(O, R, D, Cc),
+        dots(M), lab('P', P(M.x, M.y - 20)), center(), labels({ A, B, C: Cc, D }, O),
+    ], '∠APB = (∿AB + ∿CD) / 2\n∠BPC = (∿BC + ∿AD) / 2\nزاویه داخلی برابر نصف مجموع دو کمان روبه‌رویش است.');
 }
 
 function showExternalAngle() {
-    document.getElementById('menu-1').style.display = 'none';
-    document.getElementById('proof-section').style.display = 'block';
-    document.getElementById('proof').innerHTML = '';
-
-    drawExternalAngle();
+    const o = P(200, 235), R = 125, F = P(200, 30);
+    const [Cc, A] = hits(F, P(300, 330), o, R), [D, B] = hits(F, P(100, 330), o, R);
+    scene([
+        circ(o, R), seg(F, A), seg(F, B), arc(o, R, B, A), arc(o, R, Cc, D),
+        dots(F), lab('F', P(F.x + 18, F.y)), center(o), labels({ A, B, C: Cc, D }, o),
+    ], '∠F = (∿AB − ∿CD) / 2\nزاویه خارجی برابر نصف تفاضل دو کمان روبه‌رویش است.');
 }
 
-function drawExternalAngle() {
-    const canvas = document.getElementById('canvas');
-    const ctx = canvas.getContext('2d');
-
-    ctx.clearRect(0, 0, canvas.width, canvas.height);
-    ctx.fillStyle = '#000';
-    ctx.fillRect(0, 0, canvas.width, canvas.height);
-    ctx.strokeStyle = '#fff';
-    ctx.lineWidth = 2;
-
-    const centerX = canvas.width / 2;
-    const centerY = canvas.height / 2;
-    const radius = 100;
-
-    const angleA = Math.PI / 4;
-    const angleB = (3 * Math.PI) / 4;
-    const externalAngle = Math.PI / 3;
-
-    const Ax = centerX + radius * Math.cos(angleA);
-    const Ay = centerY + radius * Math.sin(angleA);
-    const Bx = centerX + radius * Math.cos(angleB);
-    const By = centerY + radius * Math.sin(angleB);
-
-    const angleC = angleA + Math.PI + externalAngle;
-    const angleD = angleB + Math.PI - externalAngle;
-
-    const Cx = centerX + radius * Math.cos(angleC);
-    const Cy = centerY + radius * Math.sin(angleC);
-    const Dx = centerX + radius * Math.cos(angleD);
-    const Dy = centerY + radius * Math.sin(angleD);
-
-    const extendedLength = 300;
-    const Gx = Cx + extendedLength * (Cx - Ax);
-    const Gy = Cy + extendedLength * (Cy - Ay);
-    const Hx = Dx + extendedLength * (Dx - Bx);
-    const Hy = Dy + extendedLength * (Dy - By);
-    const intersection = getLineIntersection(Cx, Cy, Gx, Gy, Dx, Dy, Hx, Hy);
-
-
-    let circleProgress = 0;
-
-    function drawCircle() {
-        ctx.beginPath();
-        ctx.arc(centerX, centerY, radius, 0, circleProgress * 3 * Math.PI);
-        ctx.stroke();
-        circleProgress += 0.01;
-        if (circleProgress <= 1) {
-            requestAnimationFrame(drawCircle);
-        } else {
-            drawLines();
-        }
-    }
-
-    let lineProgress = 0;
-
-    function drawLines() {
-        ctx.strokeStyle = '#fff';
-        ctx.beginPath();
-        ctx.moveTo(Cx, Cy);
-        ctx.lineTo(Cx + lineProgress * (Ax - Cx), Cy + lineProgress * (Ay - Cy));
-        ctx.stroke();
-
-        ctx.beginPath();
-        ctx.moveTo(Dx, Dy);
-        ctx.lineTo(Dx + lineProgress * (Bx - Dx), Dy + lineProgress * (By - Dy));
-        ctx.stroke();
-
-        ctx.strokeStyle = '#fff';
-        ctx.beginPath();
-        ctx.moveTo(Cx, Cy);
-        ctx.lineTo(Gx, Gy);
-        ctx.stroke();
-
-        ctx.beginPath();
-        ctx.moveTo(Dx, Dy);
-        ctx.lineTo(Hx, Hy);
-        ctx.stroke();
-
-        lineProgress += 0.02;
-        if (lineProgress <= 1) {
-            requestAnimationFrame(drawLines);
-        } else {
-            labelPoints();
-        }
-    }
-
-    function labelPoints() {
-        ctx.fillStyle = '#ff8000';
-        ctx.font = '20px Estedad';
-        ctx.fillText('A', Ax + 10, Ay + 10);
-        ctx.fillText('B', Bx + 10, By + 10);
-        ctx.fillText('C', Cx + 10, Cy + 10);
-        ctx.fillText('D', Dx + 10, Dy + 10);
-
-        ctx.beginPath();
-        ctx.arc(centerX, centerY, 5, 0, Math.PI * 2);
-        ctx.fillStyle = '#ff8000';
-        ctx.fill();
-        ctx.fillText('O', centerX - 10, centerY - 10);
-
-        ctx.fillStyle = '#ff8000';
-        ctx.beginPath();
-        ctx.arc(intersection.x, intersection.y, 5, 0, Math.PI * 2);
-        ctx.fill();
-        ctx.fillText('F', intersection.x + 10, intersection.y + 10);
-
-        const proof = document.getElementById('proof');
-        const text = '∠F = (∿AB - ∿CD)/2';
-        typeText(proof, text, 50);
-    }
-
-    drawCircle();
-}
-
-function getLineIntersection(x1, y1, x2, y2, x3, y3, x4, y4) {
-    const denom = (x1 - x2) * (y3 - y4) - (y1 - y2) * (x3 - x4);
-    if (denom === 0) return null;
-    const intersectX = ((x1 * y2 - y1 * x2) * (x3 - x4) - (x1 - x2) * (x3 * y4 - y3 * x4)) / denom;
-    const intersectY = ((x1 * y2 - y1 * x2) * (y3 - y4) - (y1 - y2) * (x3 * y4 - y3 * x4)) / denom;
-    return { x: intersectX, y: intersectY };
+function chordScene(text, a, b) {
+    const R = 140, A = polar(O, R, a), B = polar(O, R, b), H = mid(A, B), m = (a + b) / 2, Cc = polar(O, R, m);
+    scene([
+        circ(O, R), seg(A, B), seg(O, A, { dash: 1 }), seg(O, B, { dash: 1 }), seg(polar(O, R, m + 180), Cc, { c: 'accent' }),
+        dots(H), center(), labels({ A, B, C: Cc }, O), lab('H', P(H.x + 16, H.y - 14)),
+    ], text);
 }
 
 function showDiameterPerpendicularToChord() {
-    document.getElementById('menu-1').style.display = 'none';
-    document.getElementById('proof-section').style.display = 'block';
-    document.getElementById('proof').innerHTML = '';
-
-    drawDiameterPerpendicularToChord();
-}
-
-function drawDiameterPerpendicularToChord() {
-    const canvas = document.getElementById('canvas');
-    const ctx = canvas.getContext('2d');
-
-    ctx.clearRect(0, 0, canvas.width, canvas.height);
-    ctx.fillStyle = '#000';
-    ctx.fillRect(0, 0, canvas.width, canvas.height);
-    ctx.strokeStyle = '#fff';
-    ctx.lineWidth = 2;
-
-    const centerX = canvas.width / 2;
-    const centerY = canvas.height / 2;
-    const radius = 100;
-
-    let angleA, angleB;
-    do {
-        angleA = Math.random() * Math.PI * 2;
-        angleB = Math.random() * Math.PI * 2;
-    } while (Math.abs(angleA - angleB) < Math.PI / 4 || Math.abs(angleA - angleB) > (3 * Math.PI) / 4);
-
-    const Ax = centerX + radius * Math.cos(angleA);
-    const Ay = centerY + radius * Math.sin(angleA);
-    const Bx = centerX + radius * Math.cos(angleB);
-    const By = centerY + radius * Math.sin(angleB);
-
-    const Hx = (Ax + Bx) / 2;
-    const Hy = (Ay + By) / 2;
-
-    const angleC = (angleA + angleB) / 2;
-    const Cx = centerX + radius * Math.cos(angleC);
-    const Cy = centerY + radius * Math.sin(angleC);
-
-    let circleProgress = 0;
-
-    function drawCircle() {
-        ctx.beginPath();
-        ctx.arc(centerX, centerY, radius, 0, circleProgress * 3 * Math.PI);
-        ctx.stroke();
-        circleProgress += 0.01;
-        if (circleProgress <= 1) {
-            requestAnimationFrame(drawCircle);
-        } else {
-            drawChordAB();
-        }
-    }
-
-    let chordProgress = 0;
-
-    function drawChordAB() {
-        ctx.beginPath();
-        ctx.moveTo(Ax, Ay);
-        ctx.lineTo(Ax + chordProgress * (Bx - Ax), Ay + chordProgress * (By - Ay));
-        ctx.stroke();
-        chordProgress += 0.02;
-        if (chordProgress <= 1) {
-            requestAnimationFrame(drawChordAB);
-        } else {
-            drawDashedLinesOA_OB();
-        }
-    }
-
-    let lineOADashProgress = 0;
-    function drawDashedLinesOA_OB() {
-        ctx.setLineDash([5, 5]);
-        ctx.beginPath();
-        ctx.moveTo(centerX, centerY);
-        ctx.lineTo(centerX + lineOADashProgress * (Ax - centerX), centerY + lineOADashProgress * (Ay - centerY));
-        ctx.moveTo(centerX, centerY);
-        ctx.lineTo(centerX + lineOADashProgress * (Bx - centerX), centerY + lineOADashProgress * (By - centerY));
-        ctx.stroke();
-        lineOADashProgress += 0.02;
-        if (lineOADashProgress <= 1) {
-            requestAnimationFrame(drawDashedLinesOA_OB);
-        } else {
-            drawDiameterOC();
-        }
-    }
-
-    let diameterProgress = 0;
-
-    function drawDiameterOC() {
-        ctx.setLineDash([]);
-        ctx.beginPath();
-        ctx.moveTo(centerX - (Cx - centerX), centerY - (Cy - centerY));
-        ctx.lineTo(centerX + diameterProgress * (Cx - centerX), centerY + diameterProgress * (Cy - centerY));
-        ctx.stroke();
-        diameterProgress += 0.02;
-        if (diameterProgress <= 1) {
-            requestAnimationFrame(drawDiameterOC);
-        } else {
-            labelPoints();
-        }
-    }
-
-    function labelPoints() {
-        ctx.fillStyle = '#ff8000';
-        ctx.font = '20px Estedad';
-        ctx.fillText('A', Ax + 10, Ay + 10);
-        ctx.fillText('B', Bx + 10, By + 10);
-        ctx.fillText('H', Hx + 10, Hy + 10);
-        ctx.fillText('C', Cx + 10, Cy + 10);
-
-        ctx.beginPath();
-        ctx.arc(centerX, centerY, 5, 0, Math.PI * 2);
-        ctx.fillStyle = '#ff8000';
-        ctx.fill();
-        ctx.fillText('O', centerX - 10, centerY - 10);
-
-        const proof = document.getElementById('proof');
-        const text = 'فرض: H1 = H2<br>حکم: AH = BH<br>اثبات: OA = OB = r، OH = OH ⇒ ΔOAH ≅ ΔOBH<br>⇒ AH = BH.<br>از طرفی O1 = O2 ⇒ ∿AC = ∿BC.';
-        typeText(proof, text, 50);
-    }
-
-    drawCircle();
+    chordScene('فرض: OC ⊥ AB (∠H₁ = ∠H₂ = 90°)\nحکم: AH = BH , ∿AC = ∿BC\nاثبات: OA = OB = r , OH = OH ⇒ ΔOAH ≅ ΔOBH (وتر و یک ضلع)\n⇒ AH = BH\nاز طرفی ∠O₁ = ∠O₂ ⇒ ∿AC = ∿BC', 210, 330);
 }
 
 function showDiameterBisectingChord() {
-    document.getElementById('menu-1').style.display = 'none';
-    document.getElementById('proof-section').style.display = 'block';
-    document.getElementById('proof').innerHTML = '';
-
-    drawDiameterBisectingChord();
-}
-
-function drawDiameterBisectingChord() {
-    const canvas = document.getElementById('canvas');
-    const ctx = canvas.getContext('2d');
-
-    ctx.clearRect(0, 0, canvas.width, canvas.height);
-    ctx.fillStyle = '#000';
-    ctx.fillRect(0, 0, canvas.width, canvas.height);
-    ctx.strokeStyle = '#fff';
-    ctx.lineWidth = 2;
-
-    const centerX = canvas.width / 2;
-    const centerY = canvas.height / 2;
-    const radius = 100;
-
-    let angleA, angleB;
-    do {
-        angleA = Math.random() * Math.PI * 2;
-        angleB = Math.random() * Math.PI * 2;
-    } while (Math.abs(angleA - angleB) < Math.PI / 4 || Math.abs(angleA - angleB) > (3 * Math.PI) / 4);
-
-    const Ax = centerX + radius * Math.cos(angleA);
-    const Ay = centerY + radius * Math.sin(angleA);
-    const Bx = centerX + radius * Math.cos(angleB);
-    const By = centerY + radius * Math.sin(angleB);
-
-    const Hx = (Ax + Bx) / 2;
-    const Hy = (Ay + By) / 2;
-
-    const angleC = (angleA + angleB) / 2;
-    const Cx = centerX + radius * Math.cos(angleC);
-    const Cy = centerY + radius * Math.sin(angleC);
-
-    let circleProgress = 0;
-
-    function drawCircle() {
-        ctx.beginPath();
-        ctx.arc(centerX, centerY, radius, 0, circleProgress * 3 * Math.PI);
-        ctx.stroke();
-        circleProgress += 0.01;
-        if (circleProgress <= 1) {
-            requestAnimationFrame(drawCircle);
-        } else {
-            drawChordAB();
-        }
-    }
-
-    let chordProgress = 0;
-
-    function drawChordAB() {
-        ctx.beginPath();
-        ctx.moveTo(Ax, Ay);
-        ctx.lineTo(Ax + chordProgress * (Bx - Ax), Ay + chordProgress * (By - Ay));
-        ctx.stroke();
-        chordProgress += 0.02;
-        if (chordProgress <= 1) {
-            requestAnimationFrame(drawChordAB);
-        } else {
-            drawDashedLinesOA_OB();
-        }
-    }
-
-    let lineOADashProgress = 0;
-    function drawDashedLinesOA_OB() {
-        ctx.setLineDash([5, 5]);
-        ctx.beginPath();
-        ctx.moveTo(centerX, centerY);
-        ctx.lineTo(centerX + lineOADashProgress * (Ax - centerX), centerY + lineOADashProgress * (Ay - centerY));
-        ctx.moveTo(centerX, centerY);
-        ctx.lineTo(centerX + lineOADashProgress * (Bx - centerX), centerY + lineOADashProgress * (By - centerY));
-        ctx.stroke();
-        lineOADashProgress += 0.02;
-        if (lineOADashProgress <= 1) {
-            requestAnimationFrame(drawDashedLinesOA_OB);
-        } else {
-            drawDiameterOC();
-        }
-    }
-
-    let diameterProgress = 0;
-
-    function drawDiameterOC() {
-        ctx.setLineDash([]);
-        ctx.beginPath();
-        ctx.moveTo(centerX - (Cx - centerX), centerY - (Cy - centerY));
-        ctx.lineTo(centerX + diameterProgress * (Cx - centerX), centerY + diameterProgress * (Cy - centerY));
-        ctx.stroke();
-        diameterProgress += 0.02;
-        if (diameterProgress <= 1) {
-            requestAnimationFrame(drawDiameterOC);
-        } else {
-            labelPoints();
-        }
-    }
-
-    function labelPoints() {
-        ctx.fillStyle = '#ff8000';
-        ctx.font = '20px Estedad';
-        ctx.fillText('A', Ax + 10, Ay + 10);
-        ctx.fillText('B', Bx + 10, By + 10);
-        ctx.fillText('H', Hx + 10, Hy + 10);
-        ctx.fillText('C', Cx + 10, Cy + 10);
-
-        ctx.beginPath();
-        ctx.arc(centerX, centerY, 5, 0, Math.PI * 2);
-        ctx.fillStyle = '#ff8000';
-        ctx.fill();
-        ctx.fillText('O', centerX - 10, centerY - 10);
-
-        const proof = document.getElementById('proof');
-        const text = 'فرض: AH = BH<br>حکم: H1 = H2 = 90<br>اثبات: OA = OB = r، AH = BH، OH = OH<br>⇒ ΔOAH ≅ ΔOBH ⇒ H1 = H2<br>از طرفی H1 + H2 = 180 ⇒ H1 = H2 = 90.<br>از طرفی O1 = O2 ⇒ ∿AC = ∿BC.';
-        typeText(proof, text, 50);
-    }
-
-    drawCircle();
+    chordScene('فرض: AH = BH\nحکم: ∠H₁ = ∠H₂ = 90°\nاثبات: OA = OB = r , AH = BH , OH = OH\n⇒ ΔOAH ≅ ΔOBH (ض ض ض) ⇒ ∠H₁ = ∠H₂\nاز طرفی ∠H₁ + ∠H₂ = 180° ⇒ ∠H₁ = ∠H₂ = 90°\nاز طرفی ∠O₁ = ∠O₂ ⇒ ∿AC = ∿BC', 160, 60);
 }
 
 function showDiameterInequalityProof() {
-    document.getElementById('menu-1').style.display = 'none';
-    document.getElementById('proof-section').style.display = 'block';
-    document.getElementById('proof').innerHTML = '';
-
-    drawUnequalChordsProof();
-}
-
-function drawUnequalChordsProof() {
-    const canvas = document.getElementById('canvas');
-    const ctx = canvas.getContext('2d');
-    ctx.clearRect(0, 0, canvas.width, canvas.height);
-    ctx.fillStyle = '#000';
-    ctx.fillRect(0, 0, canvas.width, canvas.height);
-    ctx.strokeStyle = '#fff';
-    ctx.lineWidth = 2;
-
-    const centerX = canvas.width / 2;
-    const centerY = canvas.height / 2;
-    const radius = 100;
-
-    let angleA = Math.random() * (Math.PI / 3) + (4 * Math.PI / 9);
-    let angleB = angleA + Math.random() * (Math.PI / 3) + (4 * Math.PI / 9);
-
-    const Ax = centerX + radius * Math.cos(angleA);
-    const Ay = centerY + radius * Math.sin(angleA);
-    const Bx = centerX + radius * Math.cos(angleB);
-    const By = centerY + radius * Math.sin(angleB);
-
-
-    let angleC = angleA + Math.PI;
-    let angleD = angleC + Math.random() * (Math.PI / 5) + Math.PI / 5;
-
-    const Cx = centerX + radius * Math.cos(angleC);
-    const Cy = centerY + radius * Math.sin(angleC);
-    const Dx = centerX + radius * Math.cos(angleD);
-    const Dy = centerY + radius * Math.sin(angleD);
-
-    const Hx = (Ax + Bx) / 2;
-    const Hy = (Ay + By) / 2;
-    const HxPrime = (Cx + Dx) / 2;
-    const HyPrime = (Cy + Dy) / 2;
-
-    let circleProgress = 0;
-
-    function drawCircle() {
-        ctx.beginPath();
-        ctx.arc(centerX, centerY, radius, 0, circleProgress * 3 * Math.PI);
-        ctx.stroke();
-        circleProgress += 0.01;
-        if (circleProgress <= 1) {
-            requestAnimationFrame(drawCircle);
-        } else {
-            drawChordAB();
-        }
-    }
-
-    let chordProgress = 0;
-
-    function drawChordAB() {
-        ctx.beginPath();
-        ctx.moveTo(Ax, Ay);
-        ctx.lineTo(Ax + chordProgress * (Bx - Ax), Ay + chordProgress * (By - Ay));
-        ctx.stroke();
-
-        ctx.beginPath();
-        ctx.moveTo(Cx, Cy);
-        ctx.lineTo(Cx + chordProgress * (Dx - Cx), Cy + chordProgress * (Dy - Cy));
-        ctx.stroke();
-
-        chordProgress += 0.02;
-        if (chordProgress <= 1) {
-            requestAnimationFrame(drawChordAB);
-        } else {
-            drawPerpendiculars();
-        }
-    }
-
-    let perpProgress = 0;
-
-    function drawPerpendiculars() {
-        ctx.setLineDash([5, 5]);
-
-        ctx.beginPath();
-        ctx.moveTo(centerX, centerY);
-        ctx.lineTo(centerX + perpProgress * (Hx - centerX), centerY + perpProgress * (Hy - centerY));
-
-        ctx.moveTo(centerX, centerY);
-        ctx.lineTo(centerX + perpProgress * (HxPrime - centerX), centerY + perpProgress * (HyPrime - centerY));
-        ctx.stroke();
-
-        perpProgress += 0.02;
-        if (perpProgress <= 1) {
-            requestAnimationFrame(drawPerpendiculars);
-        } else {
-            labelPoints();
-        }
-    }
-
-    function labelPoints() {
-        ctx.setLineDash([]);
-        ctx.fillStyle = '#ff8000';
-        ctx.font = '20px Estedad';
-
-        ctx.fillText('A', Ax + 10, Ay + 10);
-        ctx.fillText('B', Bx + 10, By + 10);
-        ctx.fillText('C', Cx + 10, Cy + 10);
-        ctx.fillText('D', Dx + 10, Dy + 10);
-        ctx.fillText('H', Hx + 10, Hy + 10);
-        ctx.fillText("H'", HxPrime + 10, HyPrime + 10);
-
-        ctx.beginPath();
-        ctx.arc(centerX, centerY, 5, 0, Math.PI * 2);
-        ctx.fill();
-        ctx.fillText('O', centerX - 10, centerY - 10);
-
-        const proof = document.getElementById('proof');
-        const text = `
-            فرض: AB > CD<br>
-            حکم: OH < OH'<br>
-            AB > CD ⇒ ∿AB/2 > ∿CD/2 ⇒ AH > CH'<br>
-            ⇒ AH² > CH'² ⇒ r² - OH² > r² - OH'²<br>
-            ⇒ -OH² > -OH'² ⇒ OH² < OH'²<br>
-            ⇒ OH < OH'.<br>
-            در صورت جا به جایی فرض و حکم<br>
-            از پایین به بالا اثبات میکنیم
-        `;
-        typeText(proof, text, 30);
-    }
-
-    drawCircle();
+    const R = 140, [A, B, Cc, D] = [150, 30, 250, 310].map(a => polar(O, R, a)), H = mid(A, B), H2 = mid(Cc, D);
+    scene([
+        circ(O, R), seg(A, B), seg(Cc, D), seg(O, H, { dash: 1, c: 'accent' }), seg(O, H2, { dash: 1, c: 'accent' }), seg(O, A, { dash: 1 }), seg(O, Cc, { dash: 1 }),
+        dots(H, H2), center(), labels({ A, B, C: Cc, D }, O), lab('H', P(H.x, H.y - 18)), lab('H′', P(H2.x, H2.y + 18)),
+    ], 'فرض: AB > CD\nحکم: OH < OH′\nAB > CD ⇒ AB / 2 > CD / 2 ⇒ AH > CH′\n⇒ AH² > CH′² ⇒ r² − OH² > r² − OH′²\n⇒ OH² < OH′² ⇒ OH < OH′\nبرای عکس قضیه، همین مراحل را از پایین به بالا طی می‌کنیم.');
 }
 
 function showParallelChordsProof() {
-    document.getElementById('menu-1').style.display = 'none';
-    document.getElementById('proof-section').style.display = 'block';
-    document.getElementById('proof').innerHTML = '';
-
-    drawParallelChords();
-}
-
-function drawParallelChords() {
-    const canvas = document.getElementById('canvas');
-    const ctx = canvas.getContext('2d');
-
-    ctx.clearRect(0, 0, canvas.width, canvas.height);
-    ctx.fillStyle = '#000';
-    ctx.fillRect(0, 0, canvas.width, canvas.height);
-    ctx.strokeStyle = '#fff';
-    ctx.lineWidth = 2;
-
-    const centerX = canvas.width / 2;
-    const centerY = canvas.height / 2;
-    const radius = 100;
-
-    let circleProgress = 0;
-
-    function drawCircle() {
-        ctx.beginPath();
-        ctx.arc(centerX, centerY, radius, 0, circleProgress * 3 * Math.PI);
-        ctx.stroke();
-        circleProgress += 0.02;
-        if (circleProgress <= 1) {
-            requestAnimationFrame(drawCircle);
-        } else {
-            drawParallelChordsAnimated();
-        }
-    }
-
-    function drawParallelChordsAnimated() {
-        const angleC = Math.PI / 4;
-        const angleA = -Math.PI / 4;
-        const angleD = (3 * Math.PI) / 4;
-        const angleB = -((3 * Math.PI) / 4);
-
-        const Cx = centerX + radius * Math.cos(angleC);
-        const Cy = centerY + radius * Math.sin(angleC);
-        const Ax = centerX + radius * Math.cos(angleA);
-        const Ay = centerY + radius * Math.sin(angleA);
-        const Dx = centerX + radius * Math.cos(angleD);
-        const Dy = centerY + radius * Math.sin(angleD);
-        const Bx = centerX + radius * Math.cos(angleB);
-        const By = centerY + radius * Math.sin(angleB);
-
-        let chordProgress = 0;
-
-        function drawChordAC() {
-            ctx.beginPath();
-            ctx.moveTo(Ax, Ay);
-            ctx.lineTo(Ax + chordProgress * (Cx - Ax), Ay + chordProgress * (Cy - Ay));
-            ctx.stroke();
-            chordProgress += 0.02;
-            if (chordProgress <= 1) {
-                requestAnimationFrame(drawChordAC);
-            } else {
-                chordProgress = 0;
-                drawChordBD();
-            }
-        }
-
-        function drawChordBD() {
-            ctx.beginPath();
-            ctx.moveTo(Bx, By);
-            ctx.lineTo(Bx + chordProgress * (Dx - Bx), By + chordProgress * (Dy - By));
-            ctx.stroke();
-            chordProgress += 0.02;
-            if (chordProgress <= 1) {
-                requestAnimationFrame(drawChordBD);
-            } else {
-                chordProgress = 0;
-                drawDiagonalADAnimated();
-            }
-        }
-
-        function drawDiagonalADAnimated() {
-            let diagonalProgress = 0;
-            ctx.setLineDash([5, 5]);
-
-            function drawDiagonalAD() {
-                ctx.beginPath();
-                ctx.moveTo(Ax, Ay);
-                ctx.lineTo(Ax + diagonalProgress * (Dx - Ax), Ay + diagonalProgress * (Dy - Ay));
-                ctx.stroke();
-                diagonalProgress += 0.02;
-                if (diagonalProgress <= 1) {
-                    requestAnimationFrame(drawDiagonalAD);
-                } else {
-                    ctx.setLineDash([]);
-                    labelPoints();
-                }
-            }
-
-            drawDiagonalAD();
-        }
-
-        function labelPoints() {
-            ctx.fillStyle = '#ff8000';
-            ctx.font = '20px Estedad';
-            ctx.fillText('A', Ax + 10, Ay + 10);
-            ctx.fillText('C', Cx + 10, Cy + 10);
-            ctx.fillText('D', Dx + 10, Dy + 10);
-            ctx.fillText('B', Bx + 10, By + 10);
-
-            ctx.beginPath();
-            ctx.arc(centerX, centerY, 5, 0, Math.PI * 2);
-            ctx.fillStyle = '#ff8000';
-            ctx.fill();
-            ctx.fillText('O', centerX - 10, centerY - 10);
-
-            const proof = document.getElementById('proof');
-            const text = 'فرض: BD ‖ AC<br>حکم: ∿AB = ∿CD<br>خط مورب را رسم میکنیم<br>طبق قضیه موازی مورب ⇒ A = D<br>A و D محاطی اند ⇒ ∿AB/2 = ∿CD/2<br>⇒ ∿AB = ∿CD';
-            typeText(proof, text, 50);
-        }
-
-        drawChordAC();
-    }
-
-    drawCircle();
+    const R = 140, [A, Cc, B, D] = [140, 40, 220, 320].map(a => polar(O, R, a));
+    scene([
+        circ(O, R), seg(A, Cc), seg(B, D), seg(A, D, { dash: 1 }), arc(O, R, A, B), arc(O, R, D, Cc),
+        center(), labels({ A, B, C: Cc, D }, O),
+    ], 'فرض: AC ‖ BD\nحکم: ∿AB = ∿CD\nمورب AD را رسم می‌کنیم.\nطبق قضیه خطوط موازی و مورب: ∠CAD = ∠ADB\nهر دو زاویه محاطی‌اند ⇒ ∿CD / 2 = ∿AB / 2\n⇒ ∿AB = ∿CD');
 }
 
 function showSpecialCaseProof() {
-    document.getElementById('menu-1').style.display = 'none';
-    document.getElementById('proof-section').style.display = 'block';
-    document.getElementById('proof').innerHTML = '';
-
-    drawSpecialCase();
+    const R = 140, A = polar(O, R, 150), B = polar(O, R, 30), Cc = polar(O, R, 270);
+    scene([
+        circ(O, R), seg(A, B), line(P(Cc.x - 1, Cc.y), P(Cc.x + 1, Cc.y), 150), seg(A, Cc, { dash: 1 }),
+        arc(O, R, A, Cc), arc(O, R, Cc, B),
+        center(), labels({ A, B, C: Cc }, O), lab('d', P(Cc.x + 140, Cc.y - 16)),
+    ], 'فرض: d ‖ AB و d در C بر دایره مماس است\nحکم: ∿AC = ∿BC\nمورب AC را رسم می‌کنیم.\nطبق قضیه خطوط موازی و مورب، زاویه محاطی A با زاویه ظلی C برابر است\n⇒ ∿BC / 2 = ∿AC / 2\n⇒ ∿AC = ∿BC');
 }
 
-function drawSpecialCase() {
-    const canvas = document.getElementById('canvas');
-    const ctx = canvas.getContext('2d');
-
-    ctx.clearRect(0, 0, canvas.width, canvas.height);
-    ctx.fillStyle = '#000';
-    ctx.fillRect(0, 0, canvas.width, canvas.height);
-    ctx.strokeStyle = '#fff';
-    ctx.lineWidth = 2;
-
-    const centerX = canvas.width / 2;
-    const centerY = canvas.height / 2;
-    const radius = 100;
-
-    let circleProgress = 0;
-
-    function drawCircle() {
-        ctx.beginPath();
-        ctx.arc(centerX, centerY, radius, 0, circleProgress * 3 * Math.PI);
-        ctx.stroke();
-        circleProgress += 0.02;
-        if (circleProgress <= 1) {
-            requestAnimationFrame(drawCircle);
-        } else {
-            drawParallelChordAnimated();
-        }
-    }
-
-    function drawParallelChordAnimated() {
-        const angleA = Math.PI / 4;
-        const angleB = -Math.PI / 4;
-
-        const Ax = centerX + radius * Math.cos(angleA);
-        const Ay = centerY + radius * Math.sin(angleA);
-        const Bx = centerX + radius * Math.cos(angleB);
-        const By = centerY + radius * Math.sin(angleB);
-
-        let chordProgress = 0;
-
-        function drawChordAB() {
-            ctx.beginPath();
-            ctx.moveTo(Ax, Ay);
-            ctx.lineTo(Ax + chordProgress * (Bx - Ax), Ay + chordProgress * (By - Ay));
-            ctx.stroke();
-            chordProgress += 0.02;
-            if (chordProgress <= 1) {
-                requestAnimationFrame(drawChordAB);
-            } else {
-                chordProgress = 0;
-                drawTangentAnimated();
-            }
-        }
-
-        function drawTangentAnimated() {
-            const tangentAngle = Math.PI;
-            const tangentX = centerX + radius * Math.cos(tangentAngle);
-            const tangentY = centerY + radius * Math.sin(tangentAngle);
-            const tangentLength = 150;
-
-            let tangentProgress = 0;
-
-            function drawTangent() {
-                ctx.beginPath();
-                ctx.moveTo(tangentX, tangentY - tangentProgress * (tangentLength / 2));
-                ctx.lineTo(tangentX, tangentY + tangentProgress * (tangentLength / 2));
-                ctx.stroke();
-                tangentProgress += 0.02;
-                if (tangentProgress <= 1) {
-                    requestAnimationFrame(drawTangent);
-                } else {
-                    ctx.fillStyle = '#ff8000';
-                    ctx.fillText('d', tangentX + 10, tangentY + tangentLength / 2 + 10);
-                    drawDashedLineACAnimated();
-                }
-            }
-
-            drawTangent();
-        }
-
-        function drawDashedLineACAnimated() {
-            const tangentAngle = Math.PI;
-            const tangentX = centerX + radius * Math.cos(tangentAngle);
-            const tangentY = centerY + radius * Math.sin(tangentAngle);
-
-            let dashProgress = 0;
-            ctx.setLineDash([5, 5]);
-
-            function drawDashedLineAC() {
-                ctx.beginPath();
-                ctx.moveTo(Ax, Ay);
-                ctx.lineTo(Ax + dashProgress * (tangentX - Ax), Ay + dashProgress * (tangentY - Ay));
-                ctx.stroke();
-                dashProgress += 0.02;
-                if (dashProgress <= 1) {
-                    requestAnimationFrame(drawDashedLineAC);
-                } else {
-                    ctx.setLineDash([]);
-                    labelPoints(Ax, Ay, Bx, By, tangentX, tangentY);
-                }
-            }
-
-            drawDashedLineAC();
-        }
-
-        function labelPoints(Ax, Ay, Bx, By, Cx, Cy) {
-            ctx.fillStyle = '#ff8000';
-            ctx.font = '20px Estedad';
-            ctx.fillText('A', Ax + 10, Ay + 10);
-            ctx.fillText('B', Bx + 10, By + 10);
-            ctx.fillText('C', Cx - 20, Cy + 5);
-
-            labelCenter();
-
-            const proof = document.getElementById('proof');
-            const text = 'فرض: d ‖ AB<br>حکم: ∿AC = ∿BC<br>خط مورب را رسم میکنیم<br>طبق قضیه موازی مورب ⇒ A = C<br>A و C محاطی اند ⇒ ∿BC/2 = ∿AC/2<br>⇒ ∿BC = ∿AC';
-            typeText(proof, text, 50);
-        }
-
-        function labelCenter() {
-            ctx.fillStyle = '#ff8000';
-            ctx.beginPath();
-            ctx.arc(centerX, centerY, 5, 0, Math.PI * 2);
-            ctx.fill();
-            ctx.fillText('O', centerX - 10, centerY - 10);
-        }
-
-        drawChordAB();
-    }
-
-    drawCircle();
-}
-
+// ---------- Lesson 2 ----------
 function showlengthRelation1() {
-    document.getElementById('menu-2').style.display = 'none';
-    document.getElementById('proof-section2').style.display = 'block';
-    document.getElementById('proof2').innerHTML = '';
-
-    lengthRelation1();
-}
-
-function lengthRelation1() {
-    const canvas = document.getElementById('canvas2');
-    const ctx = canvas.getContext('2d');
-
-    ctx.clearRect(0, 0, canvas.width, canvas.height);
-    ctx.fillStyle = '#000';
-    ctx.fillRect(0, 0, canvas.width, canvas.height);
-    ctx.strokeStyle = '#fff';
-    ctx.lineWidth = 2;
-
-    const centerX = canvas.width / 2;
-    const centerY = canvas.height / 2;
-    const radius = 100;
-
-    let circleProgress = 0;
-
-    function drawCircle() {
-        ctx.beginPath();
-        ctx.arc(centerX, centerY, radius, 0, circleProgress * 3 * Math.PI);
-        ctx.stroke();
-        circleProgress += 0.02;
-        if (circleProgress <= 1) {
-            requestAnimationFrame(drawCircle);
-        } else {
-            drawTriangleAndTangent();
-        }
-    }
-
-    function drawTriangleAndTangent() {
-        const angleB = Math.PI / 4;
-        const angleC = -Math.PI / 4;
-
-        const Bx = centerX + radius * Math.cos(angleB);
-        const By = centerY - radius * Math.sin(angleB);
-        const Cx = centerX + radius * Math.cos(angleC);
-        const Cy = centerY - radius * Math.sin(angleC);
-
-        const Dx = centerX - radius * Math.cos(angleC) + 70;
-        const Dy = centerY + radius * Math.sin(angleC) - 30;
-
-        const tangentLength = 150;
-        const Ax = Bx + tangentLength * Math.cos(angleB + Math.PI / 2);
-        const Ay = By - tangentLength * Math.sin(angleB + Math.PI / 2);
-
-        let chordProgress = 0;
-
-        function drawChordAB() {
-            ctx.beginPath();
-            ctx.moveTo(Bx, By);
-            ctx.lineTo(Bx + chordProgress * (Ax - Bx), By + chordProgress * (Ay - By));
-            ctx.stroke();
-            chordProgress += 0.02;
-            if (chordProgress <= 1) {
-                requestAnimationFrame(drawChordAB);
-            } else {
-                chordProgress = 0;
-                drawTriangleLines();
-            }
-        }
-
-        function drawTriangleLines() {
-            let lineProgress = 0;
-
-            function drawLineAC() {
-                ctx.beginPath();
-                ctx.moveTo(Ax, Ay);
-                ctx.lineTo(Ax + lineProgress * (Cx - Ax), Ay + lineProgress * (Cy - Ay));
-                ctx.stroke();
-                lineProgress += 0.02;
-                if (lineProgress <= 1) {
-                    requestAnimationFrame(drawLineAC);
-                } else {
-                    lineProgress = 0;
-                    drawLineAD();
-                }
-            }
-
-            function drawLineAD() {
-                ctx.beginPath();
-                ctx.moveTo(Ax, Ay);
-                ctx.lineTo(Dx, Dy);
-                ctx.stroke();
-                drawDashedLines();
-            }
-
-            drawLineAC();
-        }
-
-        function drawDashedLines() {
-            let dashProgress = 0;
-            ctx.setLineDash([5, 5]);
-
-            function drawDashedBC() {
-                ctx.beginPath();
-                ctx.moveTo(Bx, By);
-                ctx.lineTo(Bx + dashProgress * (Cx - Bx), By + dashProgress * (Cy - By));
-                ctx.stroke();
-                dashProgress += 0.02;
-                if (dashProgress <= 1) {
-                    requestAnimationFrame(drawDashedBC);
-                } else {
-                    dashProgress = 0;
-                    drawDashedBD();
-                }
-            }
-
-            function drawDashedBD() {
-                ctx.beginPath();
-                ctx.moveTo(Bx, By);
-                ctx.lineTo(Bx + dashProgress * (Dx - Bx), By + dashProgress * (Dy - By));
-                ctx.stroke();
-                dashProgress += 0.02;
-                if (dashProgress <= 1) {
-                    requestAnimationFrame(drawDashedBD);
-                } else {
-                    ctx.setLineDash([]);
-                    labelPoints(Ax, Ay, Bx, By, Cx, Cy, centerX, centerY, Dx, Dy);
-                }
-            }
-
-            drawDashedBC();
-        }
-
-        drawChordAB();
-    }
-
-    function labelPoints(Ax, Ay, Bx, By, Cx, Cy, Ox, Oy, Dx, Dy) {
-        ctx.fillStyle = '#ff8000';
-        ctx.font = '20px Estedad';
-        ctx.fillText('A', Ax + 10, Ay);
-        ctx.fillText('B', Bx + 10, By - 10);
-        ctx.fillText('C', Cx - 20, Cy + 10);
-        ctx.fillText('D', Dx + 10, Dy + 10);
-        ctx.fillText('O', Ox - 10, Oy - 10);
-
-        ctx.beginPath();
-        ctx.arc(Ox, Oy, 5, 0, Math.PI * 2);
-        ctx.fill();
-
-        const proof = document.getElementById('proof2');
-        const text = 'اثبات:<br> A = A, B = ∿BD / 2 = C<br>⇒ ΔABD ∼ ΔABC<br>⇒ BD/BC = AD / AB = AB / AC<br>⇒ AB² = AD × AC';
-        typeText(proof, text, 50);
-    }
-
-    drawCircle();
-}
-
-function goBackToMenu2() {
-    document.getElementById('proof-section2').style.display = 'none';
-    document.getElementById('menu-2').style.display = 'flex';
+    const o = P(240, 220), R = 120, A = P(40, 80), d = dist(o, A), t = ang(o, A) - Math.acos(R / d) * 180 / Math.PI;
+    const B = polar(o, R, t), [D, Cc] = hits(A, P(250, 250), o, R);
+    scene([
+        circ(o, R), seg(A, B), seg(A, Cc), seg(B, D, { dash: 1, c: 'accent' }), seg(B, Cc, { dash: 1, c: 'accent' }),
+        dots(A), center(o), labels({ A, B, C: Cc, D }, o),
+    ], 'AB مماس و ACD قاطع است.\n∠A = ∠A , ∠ABD = ∿BD / 2 = ∠ACB\n⇒ ΔABD ∼ ΔACB\n⇒ BD / CB = AD / AB = AB / AC\n⇒ AB² = AD × AC');
 }
 
 function lengthRelation2() {
-    document.getElementById('menu-2').style.display = 'none';
-    document.getElementById('proof-section2').style.display = 'block';
-    document.getElementById('proof2').innerHTML = '';
-
-    drawLengthRelation();
-}
-
-function drawLengthRelation() {
-    const canvas = document.getElementById('canvas2');
-    const ctx = canvas.getContext('2d');
-
-    ctx.clearRect(0, 0, canvas.width, canvas.height);
-    ctx.fillStyle = '#000';
-    ctx.fillRect(0, 0, canvas.width, canvas.height);
-    ctx.strokeStyle = '#fff';
-    ctx.lineWidth = 2;
-
-    const centerX = canvas.width / 2;
-    const centerY = canvas.height / 2;
-    const radius = 100;
-
-    const angleA = Math.random() * Math.PI * 2;
-    const angleC = angleA + Math.PI;
-    const minDistanceFromCenter = Math.PI / 4;
-
-    let angleD = angleA + minDistanceFromCenter + (Math.random() * Math.PI / 3);
-    if (angleD >= 2 * Math.PI) angleD -= 2 * Math.PI;
-
-    let angleB = angleC + minDistanceFromCenter + (Math.random() * Math.PI / 3);
-    if (angleB >= 2 * Math.PI) angleB -= 2 * Math.PI;
-
-    const Ax = centerX + radius * Math.cos(angleA);
-    const Ay = centerY + radius * Math.sin(angleA);
-    const Dx = centerX + radius * Math.cos(angleD);
-    const Dy = centerY + radius * Math.sin(angleD);
-    const Cx = centerX + radius * Math.cos(angleC);
-    const Cy = centerY + radius * Math.sin(angleC);
-    const Bx = centerX + radius * Math.cos(angleB);
-    const By = centerY + radius * Math.sin(angleB);
-
-    let circleProgress = 0;
-
-    function drawCircle() {
-        ctx.beginPath();
-        ctx.arc(centerX, centerY, radius, 0, circleProgress * 3 * Math.PI);
-        ctx.stroke();
-        circleProgress += 0.01;
-        if (circleProgress <= 1) {
-            requestAnimationFrame(drawCircle);
-        } else {
-            drawLineAC();
-        }
-    }
-
-    let lineACProgress = 0;
-
-    function drawLineAC() {
-        ctx.beginPath();
-        ctx.moveTo(Ax, Ay);
-        ctx.lineTo(Ax + lineACProgress * (Cx - Ax), Ay + lineACProgress * (Cy - Ay));
-        ctx.stroke();
-        lineACProgress += 0.02;
-        if (lineACProgress <= 1) {
-            requestAnimationFrame(drawLineAC);
-        } else {
-            drawLineBD();
-        }
-    }
-
-    let lineBDProgress = 0;
-
-    function drawLineBD() {
-        ctx.beginPath();
-        ctx.moveTo(Dx, Dy);
-        ctx.lineTo(Dx + lineBDProgress * (Bx - Dx), Dy + lineBDProgress * (By - Dy));
-        ctx.stroke();
-        lineBDProgress += 0.02;
-        if (lineBDProgress <= 1) {
-            requestAnimationFrame(drawLineBD);
-        } else {
-            drawDashedLines();
-        }
-    }
-
-    function drawDashedLines() {
-        let dashProgress = 0;
-        ctx.setLineDash([5, 5]);
-
-        function drawDashedAD() {
-            ctx.beginPath();
-            ctx.moveTo(Ax, Ay);
-            ctx.lineTo(Ax + dashProgress * (Dx - Ax), Ay + dashProgress * (Dy - Ay));
-            ctx.stroke();
-            dashProgress += 0.02;
-            if (dashProgress <= 1) {
-                requestAnimationFrame(drawDashedAD);
-            } else {
-                dashProgress = 0;
-                drawDashedCB();
-            }
-        }
-
-        function drawDashedCB() {
-            ctx.beginPath();
-            ctx.moveTo(Bx, By);
-            ctx.lineTo(Bx + dashProgress * (Cx - Bx), By + dashProgress * (Cy - By));
-            ctx.stroke();
-            dashProgress += 0.02;
-            if (dashProgress <= 1) {
-                requestAnimationFrame(drawDashedCB);
-            } else {
-                ctx.setLineDash([]);
-                drawIntersectionAndLabel();
-            }
-        }
-
-        drawDashedAD();
-    }
-
-    function drawIntersectionAndLabel() {
-        const denominator = (Ax - Cx) * (Dy - By) - (Ay - Cy) * (Dx - Bx);
-        if (denominator !== 0) {
-            const t = ((Ax - Bx) * (Dy - By) - (Ay - By) * (Dx - Bx)) / denominator;
-            const intersectionX = Ax + t * (Cx - Ax);
-            const intersectionY = Ay + t * (Cy - Ay);
-
-            ctx.beginPath();
-            ctx.arc(intersectionX, intersectionY, 5, 0, Math.PI * 2);
-            ctx.fillStyle = '#ff8000';
-            ctx.fill();
-            ctx.fillText('M', intersectionX + 10, intersectionY + 10);
-
-            ctx.fillStyle = '#ff8000';
-            ctx.font = '20px Estedad';
-            ctx.fillText('A', Ax + 10, Ay + 10);
-            ctx.fillText('D', Dx + 10, Dy + 10);
-            ctx.fillText('C', Cx + 10, Cy + 10);
-            ctx.fillText('B', Bx + 10, By + 10);
-
-            ctx.beginPath();
-            ctx.arc(centerX, centerY, 5, 0, Math.PI * 2);
-            ctx.fillStyle = '#ff8000';
-            ctx.fill();
-            ctx.fillText('O', centerX - 10, centerY - 10);
-
-            const proof = document.getElementById('proof2');
-            const text = `اثبات:<br>M1=M2 ⇒ D=∿AB/2=C,A=∿DC/2=B<br>⇒ ΔAMD ∼ ΔABC<br>⇒ AD/BC = AM/BM = MD/MC<br>⇒ AM × MC = BM × MD`;
-            typeText(proof, text, 50);
-        }
-    }
-
-    drawCircle();
+    const R = 140, [A, B, Cc, D] = [150, 75, 340, 235].map(a => polar(O, R, a)), M = inter(A, Cc, B, D);
+    scene([
+        circ(O, R), seg(A, Cc), seg(B, D), seg(A, D, { dash: 1, c: 'accent' }), seg(B, Cc, { dash: 1, c: 'accent' }),
+        dots(M), lab('M', P(M.x, M.y - 20)), center(), labels({ A, B, C: Cc, D }, O),
+    ], '∠M₁ = ∠M₂ (متقابل به رأس)\n∠D = ∿AB / 2 = ∠C\n⇒ ΔAMD ∼ ΔBMC\n⇒ AD / BC = AM / BM = MD / MC\n⇒ AM × MC = BM × MD');
 }
 
 function showlengthRelation3() {
-    document.getElementById('menu-2').style.display = 'none';
-    document.getElementById('proof-section2').style.display = 'block';
-    document.getElementById('proof2').innerHTML = '';
-
-    lengthRelation3();
+    const o = P(240, 210), R = 120, A = P(30, 70);
+    const [B, Cc] = hits(A, P(240, 150), o, R), [E, D] = hits(A, P(230, 280), o, R);
+    scene([
+        circ(o, R), seg(A, Cc), seg(A, D), seg(Cc, E, { dash: 1, c: 'accent' }), seg(B, D, { dash: 1, c: 'accent' }),
+        dots(A), center(o), labels({ A, B, C: Cc, D, E }, o),
+    ], '∠A = ∠A , ∠C = ∿BE / 2 = ∠D\n⇒ ΔACE ∼ ΔADB\n⇒ CE / DB = AE / AB = AC / AD\n⇒ AB × AC = AE × AD');
 }
 
-function lengthRelation3() {
-    const canvas = document.getElementById('canvas2');
-    const ctx = canvas.getContext('2d');
-
-    ctx.clearRect(0, 0, canvas.width, canvas.height);
-    ctx.fillStyle = '#000';
-    ctx.fillRect(0, 0, canvas.width, canvas.height);
-    ctx.strokeStyle = '#fff';
-    ctx.lineWidth = 2;
-
-    const centerX = canvas.width / 2;
-    const centerY = canvas.height / 2;
-    const radius = 100;
-
-    let circleProgress = 0;
-
-    function drawCircle() {
-        ctx.beginPath();
-        ctx.arc(centerX, centerY, radius, 0, circleProgress * 3 * Math.PI);
-        ctx.stroke();
-        circleProgress += 0.02;
-        if (circleProgress <= 1) {
-            requestAnimationFrame(drawCircle);
-        } else {
-            labelAndAnimatePoints(centerX, centerY);
-        }
-    }
-
-    function labelAndAnimatePoints(Ox, Oy) {
-        const Ax = Ox + radius * 1.5;
-        const Ay = Oy - radius * 0.5;
-
-        const dx = Ax - Ox;
-        const dy = Ay - Oy;
-        const distanceOA = Math.sqrt(dx * dx + dy * dy);
-        const scale = radius / distanceOA;
-
-        const Bx = Ox + dx * scale;
-        const By = Oy + dy * scale;
-
-        const Cx = Ox - dx * scale;
-        const Cy = Oy - dy * scale;
-
-        const angleOffset = (Math.PI / 180) * 40;
-        const Ex = Ox + (dx * Math.cos(angleOffset) - dy * Math.sin(angleOffset)) * scale + 5;
-        const Ey = Oy + (dx * Math.sin(angleOffset) + dy * Math.cos(angleOffset)) * scale - 40;
-        const Dx = Ox - (dx * Math.cos(angleOffset) - dy * Math.sin(angleOffset)) * scale + 60;
-        const Dy = Oy - (dx * Math.sin(angleOffset) + dy * Math.cos(angleOffset)) * scale + 130;
-
-        animateLine(Ax, Ay, Bx, By, () => {
-            animateLine(Bx, By, Cx, Cy, () => {
-                animateLine(Ax, Ay, Ex, Ey, () => {
-                    animateLine(Ex, Ey, Dx, Dy, () => {
-                        animateDashedLine(Cx, Cy, Ex, Ey, () => {
-                            animateDashedLine(Bx, By, Dx, Dy, () => {
-                                labelPoints(Ox, Oy, Ax, Ay, Bx, By, Cx, Cy, Ex, Ey, Dx, Dy);
-                            });
-                        });
-                    });
-                });
-            });
-        });
-    }
-
-    function animateLine(x1, y1, x2, y2, callback) {
-        let progress = 0;
-        function draw() {
-            ctx.beginPath();
-            ctx.moveTo(x1, y1);
-            ctx.lineTo(x1 + progress * (x2 - x1), y1 + progress * (y2 - y1));
-            ctx.stroke();
-            progress += 0.02;
-            if (progress <= 1) {
-                requestAnimationFrame(draw);
-            } else if (callback) {
-                callback();
-            }
-        }
-        draw();
-    }
-
-    function animateDashedLine(x1, y1, x2, y2, callback) {
-        let dashProgress = 0;
-        ctx.setLineDash([5, 5]);
-        function draw() {
-            ctx.beginPath();
-            ctx.moveTo(x1, y1);
-            ctx.lineTo(x1 + dashProgress * (x2 - x1), y1 + dashProgress * (y2 - y1));
-            ctx.stroke();
-            dashProgress += 0.02;
-            if (dashProgress <= 1) {
-                requestAnimationFrame(draw);
-            } else {
-                ctx.setLineDash([]);
-                if (callback) callback();
-            }
-        }
-        draw();
-    }
-
-    function labelPoints(Ox, Oy, Ax, Ay, Bx, By, Cx, Cy, Ex, Ey, Dx, Dy) {
-        ctx.fillStyle = '#ff8000';
-        ctx.font = '20px Estedad';
-        ctx.fillText('O', Ox - 10, Oy - 10);
-        ctx.fillText('A', Ax + 10, Ay);
-        ctx.fillText('B', Bx + 10, By);
-        ctx.fillText('C', Cx + 10, Cy);
-        ctx.fillText('E', Ex + 10, Ey);
-        ctx.fillText('D', Dx + 10, Dy);
-
-        ctx.beginPath();
-        ctx.arc(Ox, Oy, 5, 0, Math.PI * 2);
-        ctx.fill();
-
-        const proof = document.getElementById('proof2');
-        const text = 'اثبات:<br>A = A , C = ∿BE/2 = B<br>⇒ ΔACE ∼ ΔABD<br>⇒ CE/BD = AE/AB = AC/AD<br>⇒ AB × AC = AE × AD';
-        typeText(proof, text, 50);
-    }
-
-    drawCircle();
+function twoCircles(o1, r1, o2, r2, ext, int, text, extra = []) {
+    scene([
+        circ(o1, r1), circ(o2, r2), seg(o1, o2, { dash: 1 }),
+        ext ? tangents(o1, r1, o2, r2).map(([a, b]) => line(a, b, 60, { c: 'accent' })) : [],
+        int ? tangents(o1, r1, o2, r2, true).map(([a, b]) => line(a, b, 50, { c: 'accent', dash: 1 })) : [],
+        extra, center(o1), center(o2, 'O′'),
+    ], text);
 }
 
 function showTwodisjointcircles() {
-    document.getElementById('menu-2').style.display = 'none';
-    document.getElementById('proof-section2').style.display = 'block';
-    document.getElementById('proof2').innerHTML = '';
-
-    drawTwodisjointcircles();
-}
-
-function drawTwodisjointcircles() {
-    const canvas = document.getElementById('canvas2');
-    const ctx = canvas.getContext('2d');
-
-    ctx.clearRect(0, 0, canvas.width, canvas.height);
-    ctx.fillStyle = '#000';
-    ctx.fillRect(0, 0, canvas.width, canvas.height);
-    ctx.strokeStyle = '#fff';
-    ctx.lineWidth = 2;
-
-    const centerX1 = canvas.width / 3;
-    const centerY1 = canvas.height / 2;
-    const radius1 = 80;
-
-    const centerX2 = (2 * canvas.width) / 3 + 50;
-    const centerY2 = canvas.height / 2;
-    const radius2 = 50;
-
-    let circleProgress = 0;
-
-    function drawCircle1() {
-        ctx.beginPath();
-        ctx.arc(centerX1, centerY1, radius1, 0, circleProgress * Math.PI * 2);
-        ctx.stroke();
-        if (circleProgress < 1) {
-            circleProgress += 0.02;
-            requestAnimationFrame(drawCircle1);
-        } else {
-            circleProgress = 0;
-            drawCircle2();
-        }
-    }
-
-    function drawCircle2() {
-        ctx.beginPath();
-        ctx.arc(centerX2, centerY2, radius2, 0, circleProgress * Math.PI * 2);
-        ctx.stroke();
-        if (circleProgress < 1) {
-            circleProgress += 0.02;
-            requestAnimationFrame(drawCircle2);
-        } else {
-            drawDashedLine(centerX1, centerY1, centerX2, centerY2, labelPoints);
-        }
-    }
-
-    function drawDashedLine(x1, y1, x2, y2, callback) {
-        let dashProgress = 0;
-        ctx.setLineDash([5, 5]);
-        function draw() {
-            ctx.beginPath();
-            ctx.moveTo(x1, y1);
-            ctx.lineTo(x1 + dashProgress * (x2 - x1), y1 + dashProgress * (y2 - y1));
-            ctx.stroke();
-            dashProgress += 0.02;
-            if (dashProgress <= 1) {
-                requestAnimationFrame(draw);
-            } else {
-                ctx.setLineDash([]);
-                if (callback) callback();
-            }
-        }
-        draw();
-    }
-
-    function labelPoints() {
-        ctx.fillStyle = '#ff8000';
-        ctx.font = '20px Estedad';
-        ctx.fillText('O', centerX1 - 10, centerY1 - 10);
-        ctx.fillText("O'", centerX2 - 10, centerY2 - 10);
-
-        ctx.beginPath();
-        ctx.arc(centerX1, centerY1, 5, 0, Math.PI * 2);
-        ctx.fill();
-
-        ctx.beginPath();
-        ctx.arc(centerX2, centerY2, 5, 0, Math.PI * 2);
-        ctx.fill();
-
-        animateCommonTangents();
-    }
-
-    function animateCommonTangents() {
-        const tangents = [
-            { x1: centerX1 + radius1 - 35, y1: centerY1 + radius1 - 10, x2: centerX2 + radius2 - 85, y2: centerY2 - radius2 + 10 },
-            { x1: centerX1 + radius1 - 35, y1: centerY1 - radius1 + 10, x2: centerX2 + radius2 - 85, y2: centerY2 + radius2 - 10 },
-            { x1: centerX1 - radius1 + 90, y1: centerY1 - radius1, x2: centerX2 + radius2 - 60, y2: centerY2 - radius2 },
-            { x1: centerX1 - radius1 + 90, y1: centerY1 + radius1, x2: centerX2 + radius2 - 60, y2: centerY2 + radius2 }
-        ];
-
-        let tangentIndex = 0;
-
-        function drawTangent() {
-            if (tangentIndex >= tangents.length) {
-                const proof = document.getElementById('proof2');
-                const text = '<br>OO′ > r + r′<br>دو مماس مشترک خارجی<br>دو مماس مشترک داخلی';
-                typeText(proof, text, 50);
-                return;
-            }
-
-            const { x1, y1, x2, y2 } = tangents[tangentIndex];
-            let progress = 0;
-
-            function animateLine() {
-                ctx.strokeStyle = '#ff8000';
-                ctx.beginPath();
-                ctx.moveTo(x1, y1);
-                ctx.lineTo(x1 + progress * (x2 - x1), y1 + progress * (y2 - y1));
-                ctx.stroke();
-
-                progress += 0.02;
-                if (progress <= 1) {
-                    requestAnimationFrame(animateLine);
-                } else {
-                    tangentIndex++;
-                    drawTangent();
-                }
-            }
-
-            animateLine();
-        }
-
-        drawTangent();
-    }
-
-    drawCircle1();
+    twoCircles(P(115, 200), 75, P(300, 200), 45, true, true, 'دو دایره متخارج\nOO′ > r + r′\nدو مماس مشترک خارجی\nدو مماس مشترک داخلی');
 }
 
 function showTwoexternallytangentcircles() {
-    document.getElementById('menu-2').style.display = 'none';
-    document.getElementById('proof-section2').style.display = 'block';
-    document.getElementById('proof2').innerHTML = '';
-
-    drawTwoexternallytangentcircles();
-}
-
-function drawTwoexternallytangentcircles() {
-    const canvas = document.getElementById('canvas2');
-    const ctx = canvas.getContext('2d');
-
-    ctx.clearRect(0, 0, canvas.width, canvas.height);
-    ctx.fillStyle = '#000';
-    ctx.fillRect(0, 0, canvas.width, canvas.height);
-    ctx.strokeStyle = '#fff';
-    ctx.lineWidth = 2;
-
-    const centerX1 = canvas.width / 3;
-    const centerY1 = canvas.height / 2;
-    const radius1 = 80;
-
-    const centerX2 = (2 * canvas.width) / 3;
-    const centerY2 = canvas.height / 2;
-    const radius2 = 50;
-
-    let circleProgress = 0;
-
-    function drawCircle1() {
-        ctx.beginPath();
-        ctx.arc(centerX1, centerY1, radius1, 0, circleProgress * Math.PI * 2);
-        ctx.stroke();
-        if (circleProgress < 1) {
-            circleProgress += 0.02;
-            requestAnimationFrame(drawCircle1);
-        } else {
-            circleProgress = 0;
-            drawCircle2();
-        }
-    }
-
-    function drawCircle2() {
-        ctx.beginPath();
-        ctx.arc(centerX2, centerY2, radius2, 0, circleProgress * Math.PI * 2);
-        ctx.stroke();
-        if (circleProgress < 1) {
-            circleProgress += 0.02;
-            requestAnimationFrame(drawCircle2);
-        } else {
-            drawDashedLine(centerX1, centerY1, centerX2, centerY2, labelPoints);
-        }
-    }
-
-    function drawDashedLine(x1, y1, x2, y2, callback) {
-        let dashProgress = 0;
-        ctx.setLineDash([5, 5]);
-        function draw() {
-            ctx.beginPath();
-            ctx.moveTo(x1, y1);
-            ctx.lineTo(x1 + dashProgress * (x2 - x1), y1 + dashProgress * (y2 - y1));
-            ctx.stroke();
-            dashProgress += 0.02;
-            if (dashProgress <= 1) {
-                requestAnimationFrame(draw);
-            } else {
-                ctx.setLineDash([]);
-                if (callback) callback();
-            }
-        }
-        draw();
-    }
-
-    function labelPoints() {
-        ctx.fillStyle = '#ff8000';
-        ctx.font = '20px Estedad';
-        ctx.fillText('O', centerX1 - 10, centerY1 - 10);
-        ctx.fillText("O'", centerX2 - 10, centerY2 - 10);
-
-        ctx.beginPath();
-        ctx.arc(centerX1, centerY1, 5, 0, Math.PI * 2);
-        ctx.fill();
-
-        ctx.beginPath();
-        ctx.arc(centerX2, centerY2, 5, 0, Math.PI * 2);
-        ctx.fill();
-
-        animateCommonTangents();
-    }
-
-    function animateCommonTangents() {
-        const tangents = [
-            { x1: centerX1 + radius1, y1: centerY1 + radius1, x2: centerX2 + radius2 - 100, y2: centerY2 - radius2 - 30},
-            { x1: centerX1 - radius1 + 90, y1: centerY1 - radius1, x2: centerX2 + radius2 - 60, y2: centerY2 - radius2 },
-            { x1: centerX1 - radius1 + 90, y1: centerY1 + radius1, x2: centerX2 + radius2 - 60, y2: centerY2 + radius2 }
-        ];
-
-        let tangentIndex = 0;
-
-        function drawTangent() {
-            if (tangentIndex >= tangents.length) {
-                const proof = document.getElementById('proof2');
-                const text = '<br>OO′ = r + r′<br>دو مماس مشترک خارجی<br>یک مماس مشترک داخلی';
-                typeText(proof, text, 50);
-                return;
-            }
-
-            const { x1, y1, x2, y2 } = tangents[tangentIndex];
-            let progress = 0;
-
-            function animateLine() {
-                ctx.strokeStyle = '#ff8000';
-                ctx.beginPath();
-                ctx.moveTo(x1, y1);
-                ctx.lineTo(x1 + progress * (x2 - x1), y1 + progress * (y2 - y1));
-                ctx.stroke();
-
-                progress += 0.02;
-                if (progress <= 1) {
-                    requestAnimationFrame(animateLine);
-                } else {
-                    tangentIndex++;
-                    drawTangent();
-                }
-            }
-
-            animateLine();
-        }
-
-        drawTangent();
-    }
-
-    drawCircle1();
+    twoCircles(P(150, 200), 90, P(290, 200), 50, true, false, 'دو دایره مماس بیرون\nOO′ = r + r′\nدو مماس مشترک خارجی\nیک مماس مشترک داخلی',
+        line(P(240, 199), P(240, 201), 130, { c: 'accent', dash: 1 }));
 }
 
 function showTwointersectingcircles() {
-    document.getElementById('menu-2').style.display = 'none';
-    document.getElementById('proof-section2').style.display = 'block';
-    document.getElementById('proof2').innerHTML = '';
-
-    drawTwointersectingcircles();
-}
-
-function drawTwointersectingcircles() {
-    const canvas = document.getElementById('canvas2');
-    const ctx = canvas.getContext('2d');
-
-    ctx.clearRect(0, 0, canvas.width, canvas.height);
-    ctx.fillStyle = '#000';
-    ctx.fillRect(0, 0, canvas.width, canvas.height);
-    ctx.strokeStyle = '#fff';
-    ctx.lineWidth = 2;
-
-    const centerX1 = canvas.width / 3;
-    const centerY1 = canvas.height / 2;
-    const radius1 = 80;
-
-    const centerX2 = (2 * canvas.width) / 3 - 25;
-    const centerY2 = canvas.height / 2;
-    const radius2 = 50;
-
-    let circleProgress = 0;
-
-    function drawCircle1() {
-        ctx.beginPath();
-        ctx.arc(centerX1, centerY1, radius1, 0, circleProgress * Math.PI * 2);
-        ctx.stroke();
-        if (circleProgress < 1) {
-            circleProgress += 0.02;
-            requestAnimationFrame(drawCircle1);
-        } else {
-            circleProgress = 0;
-            drawCircle2();
-        }
-    }
-
-    function drawCircle2() {
-        ctx.beginPath();
-        ctx.arc(centerX2, centerY2, radius2, 0, circleProgress * Math.PI * 2);
-        ctx.stroke();
-        if (circleProgress < 1) {
-            circleProgress += 0.02;
-            requestAnimationFrame(drawCircle2);
-        } else {
-            drawDashedLine(centerX1, centerY1, centerX2, centerY2, labelPoints);
-        }
-    }
-
-    function drawDashedLine(x1, y1, x2, y2, callback) {
-        let dashProgress = 0;
-        ctx.setLineDash([5, 5]);
-        function draw() {
-            ctx.beginPath();
-            ctx.moveTo(x1, y1);
-            ctx.lineTo(x1 + dashProgress * (x2 - x1), y1 + dashProgress * (y2 - y1));
-            ctx.stroke();
-            dashProgress += 0.02;
-            if (dashProgress <= 1) {
-                requestAnimationFrame(draw);
-            } else {
-                ctx.setLineDash([]);
-                if (callback) callback();
-            }
-        }
-        draw();
-    }
-
-    function labelPoints() {
-        ctx.fillStyle = '#ff8000';
-        ctx.font = '20px Estedad';
-        ctx.fillText('O', centerX1 - 10, centerY1 - 10);
-        ctx.fillText("O'", centerX2 - 10, centerY2 - 10);
-
-        ctx.beginPath();
-        ctx.arc(centerX1, centerY1, 5, 0, Math.PI * 2);
-        ctx.fill();
-
-        ctx.beginPath();
-        ctx.arc(centerX2, centerY2, 5, 0, Math.PI * 2);
-        ctx.fill();
-
-        animateCommonTangents();
-    }
-
-    function animateCommonTangents() {
-        const tangents = [
-            { x1: centerX1 - radius1 + 100, y1: centerY1 - radius1, x2: centerX2 + radius2 - 60, y2: centerY2 - radius2 },
-            { x1: centerX1 - radius1 + 100, y1: centerY1 + radius1, x2: centerX2 + radius2 - 60, y2: centerY2 + radius2 }
-        ];
-
-        let tangentIndex = 0;
-
-        function drawTangent() {
-            if (tangentIndex >= tangents.length) {
-                const proof = document.getElementById('proof2');
-                const text = '<br>r-r′ < OO′ < r + r′<br>دو مماس مشترک خارجی<br>بدون مماس مشترک داخلی';
-                typeText(proof, text, 50);
-                return;
-            }
-
-            const { x1, y1, x2, y2 } = tangents[tangentIndex];
-            let progress = 0;
-
-            function animateLine() {
-                ctx.strokeStyle = '#ff8000';
-                ctx.beginPath();
-                ctx.moveTo(x1, y1);
-                ctx.lineTo(x1 + progress * (x2 - x1), y1 + progress * (y2 - y1));
-                ctx.stroke();
-
-                progress += 0.02;
-                if (progress <= 1) {
-                    requestAnimationFrame(animateLine);
-                } else {
-                    tangentIndex++;
-                    drawTangent();
-                }
-            }
-
-            animateLine();
-        }
-
-        drawTangent();
-    }
-
-    drawCircle1();
+    twoCircles(P(160, 200), 100, P(275, 200), 70, true, false, 'دو دایره متقاطع\nr − r′ < OO′ < r + r′\nدو مماس مشترک خارجی\nبدون مماس مشترک داخلی');
 }
 
 function showTwointernallytangentcircles() {
-    document.getElementById('menu-2').style.display = 'none';
-    document.getElementById('proof-section2').style.display = 'block';
-    document.getElementById('proof2').innerHTML = '';
-
-    drawTwointernallytangentcircles();
-}
-
-function drawTwointernallytangentcircles() {
-    const canvas = document.getElementById('canvas2');
-    const ctx = canvas.getContext('2d');
-
-    ctx.clearRect(0, 0, canvas.width, canvas.height);
-    ctx.fillStyle = '#000';
-    ctx.fillRect(0, 0, canvas.width, canvas.height);
-    ctx.strokeStyle = '#fff';
-    ctx.lineWidth = 2;
-
-    const centerX1 = canvas.width / 2;
-    const centerY1 = canvas.height / 2;
-    const radius1 = 80;
-
-    const centerX2 = (2 * canvas.width) / 2 - 170;
-    const centerY2 = canvas.height / 2;
-    const radius2 = 50;
-
-    let circleProgress = 0;
-
-    function drawCircle1() {
-        ctx.beginPath();
-        ctx.arc(centerX1, centerY1, radius1, 0, circleProgress * Math.PI * 2);
-        ctx.stroke();
-        if (circleProgress < 1) {
-            circleProgress += 0.02;
-            requestAnimationFrame(drawCircle1);
-        } else {
-            circleProgress = 0;
-            drawCircle2();
-        }
-    }
-
-    function drawCircle2() {
-        ctx.beginPath();
-        ctx.arc(centerX2, centerY2, radius2, 0, circleProgress * Math.PI * 2);
-        ctx.stroke();
-        if (circleProgress < 1) {
-            circleProgress += 0.02;
-            requestAnimationFrame(drawCircle2);
-        } else {
-            drawDashedLine(centerX1, centerY1, centerX2, centerY2, labelPoints);
-        }
-    }
-
-    function drawDashedLine(x1, y1, x2, y2, callback) {
-        let dashProgress = 0;
-        ctx.setLineDash([5, 5]);
-        function draw() {
-            ctx.beginPath();
-            ctx.moveTo(x1, y1);
-            ctx.lineTo(x1 + dashProgress * (x2 - x1), y1 + dashProgress * (y2 - y1));
-            ctx.stroke();
-            dashProgress += 0.02;
-            if (dashProgress <= 1) {
-                requestAnimationFrame(draw);
-            } else {
-                ctx.setLineDash([]);
-                if (callback) callback();
-            }
-        }
-        draw();
-    }
-
-    function labelPoints() {
-        ctx.fillStyle = '#ff8000';
-        ctx.font = '20px Estedad';
-        ctx.fillText('O', centerX1 - 10, centerY1 - 10);
-        ctx.fillText("O'", centerX2 - 10, centerY2 - 10);
-
-        ctx.beginPath();
-        ctx.arc(centerX1, centerY1, 5, 0, Math.PI * 2);
-        ctx.fill();
-
-        ctx.beginPath();
-        ctx.arc(centerX2, centerY2, 5, 0, Math.PI * 2);
-        ctx.fill();
-
-        animateCommonTangents();
-    }
-
-    function animateCommonTangents() {
-        const tangents = [
-            { x1: centerX1 + radius1 , y1: centerY1 + radius1 , x2: centerX2 + radius2 , y2: centerY2 - radius2 - 20  },
-        ];
-
-        let tangentIndex = 0;
-
-        function drawTangent() {
-            if (tangentIndex >= tangents.length) {
-                const proof = document.getElementById('proof2');
-                const text = '<br>OO′ = r - r′<br>یک مماس مشترک خارجی<br>بدون مماس مشترک داخلی';
-                typeText(proof, text, 50);
-                return;
-            }
-
-            const { x1, y1, x2, y2 } = tangents[tangentIndex];
-            let progress = 0;
-
-            function animateLine() {
-                ctx.strokeStyle = '#ff8000';
-                ctx.beginPath();
-                ctx.moveTo(x1, y1);
-                ctx.lineTo(x1 + progress * (x2 - x1), y1 + progress * (y2 - y1));
-                ctx.stroke();
-
-                progress += 0.02;
-                if (progress <= 1) {
-                    requestAnimationFrame(animateLine);
-                } else {
-                    tangentIndex++;
-                    drawTangent();
-                }
-            }
-
-            animateLine();
-        }
-
-        drawTangent();
-    }
-
-    drawCircle1();
+    twoCircles(P(200, 200), 130, P(270, 200), 60, false, false, 'دو دایره مماس درون\nOO′ = r − r′\nیک مماس مشترک خارجی\nبدون مماس مشترک داخلی',
+        line(P(330, 199), P(330, 201), 150, { c: 'accent' }));
 }
 
 function showTwoconcentriccircles() {
-    document.getElementById('menu-2').style.display = 'none';
-    document.getElementById('proof-section2').style.display = 'block';
-    document.getElementById('proof2').innerHTML = '';
-
-    drawTwoconcentriccircles();
+    const R = 140, r = 70;
+    scene([
+        circ(O, R), circ(O, r), seg(O, polar(O, R, 30), { dash: 1, c: 'accent' }), seg(O, polar(O, r, 150), { dash: 1, c: 'accent' }),
+        center(), lab('r', polar(O, 95, 42)), lab('r′', polar(O, 45, 168)),
+    ], 'دو دایره هم‌مرکز\nOO′ = 0\nبدون مماس مشترک');
 }
 
-function drawTwoconcentriccircles() {
-    const canvas = document.getElementById('canvas2');
-    const ctx = canvas.getContext('2d');
-
-    ctx.clearRect(0, 0, canvas.width, canvas.height);
-    ctx.fillStyle = '#000';
-    ctx.fillRect(0, 0, canvas.width, canvas.height);
-    ctx.strokeStyle = '#fff';
-    ctx.lineWidth = 2;
-
-    const centerX1 = canvas.width / 2;
-    const centerY1 = canvas.height / 2;
-    const radius1 = 80;
-
-    const centerX2 = (2 * canvas.width) / 2 - 200;
-    const centerY2 = canvas.height / 2;
-    const radius2 = 50;
-
-    let circleProgress = 0;
-
-    function drawCircle1() {
-        ctx.beginPath();
-        ctx.arc(centerX1, centerY1, radius1, 0, circleProgress * Math.PI * 2);
-        ctx.stroke();
-        if (circleProgress < 1) {
-            circleProgress += 0.02;
-            requestAnimationFrame(drawCircle1);
-        } else {
-            circleProgress = 0;
-            drawCircle2();
-        }
-    }
-
-    function drawCircle2() {
-        ctx.beginPath();
-        ctx.arc(centerX2, centerY2, radius2, 0, circleProgress * Math.PI * 2);
-        ctx.stroke();
-        if (circleProgress < 1) {
-            circleProgress += 0.02;
-            requestAnimationFrame(drawCircle2);
-        } else {
-            drawDashedLine(centerX1, centerY1, centerX2, centerY2, labelPoints);
-        }
-    }
-
-    function drawDashedLine(x1, y1, x2, y2, callback) {
-        let dashProgress = 0;
-        ctx.setLineDash([5, 5]);
-        function draw() {
-            ctx.beginPath();
-            ctx.moveTo(x1, y1);
-            ctx.lineTo(x1 + dashProgress * (x2 - x1), y1 + dashProgress * (y2 - y1));
-            ctx.stroke();
-            dashProgress += 0.02;
-            if (dashProgress <= 1) {
-                requestAnimationFrame(draw);
-            } else {
-                ctx.setLineDash([]);
-                if (callback) callback();
-            }
-        }
-        draw();
-    }
-
-    function labelPoints() {
-        ctx.fillStyle = '#ff8000';
-        ctx.font = '20px Estedad';
-        ctx.fillText('O', centerX1 - 10, centerY1 - 10);
-        ctx.fillText("O'", centerX2 - 10, centerY2 + 25);
-
-        ctx.beginPath();
-        ctx.arc(centerX1, centerY1, 5, 0, Math.PI * 2);
-        ctx.fill();
-
-        ctx.beginPath();
-        ctx.arc(centerX2, centerY2, 5, 0, Math.PI * 2);
-        ctx.fill();
-
-
-        const proof = document.getElementById('proof2');
-        const text = '<br>OO′ = 0 <br>بدون مماس مشترک';
-        typeText(proof, text, 50);
-    }
-
-    drawCircle1();
+function commonTangentScene(internal, text) {
+    const o1 = P(130, 210), r1 = 85, o2 = P(305, 210), r2 = 50;
+    const [T, T2] = tangents(o1, r1, o2, r2, internal).sort((p, q) => p[0].y - q[0].y)[0];
+    const A = polar(o1, internal ? r1 + r2 : r1 - r2, ang(o1, T));
+    scene([
+        circ(o1, r1), circ(o2, r2), seg(o1, o2), line(T, T2, 30, { c: 'accent' }),
+        seg(o1, internal ? A : T), seg(o2, T2), seg(o2, A, { dash: 1, c: 'accent' }),
+        dots(T, T2, A), center(o1), center(o2, 'O′'),
+        labels({ T, 'T′': T2 }, mid(o1, o2)), lab('A', P(A.x - 18, A.y + (internal ? -6 : 10))),
+    ], text);
 }
 
 function showLengthofexternalcommontangent() {
-    document.getElementById('menu-2').style.display = 'none';
-    document.getElementById('proof-section2').style.display = 'block';
-    document.getElementById('proof2').innerHTML = '';
-
-    drawLengthofexternalcommontangent();
-}
-
-function drawLengthofexternalcommontangent() {
-    const canvas = document.getElementById('canvas2');
-    const ctx = canvas.getContext('2d');
-
-    ctx.clearRect(0, 0, canvas.width, canvas.height);
-    ctx.fillStyle = '#000';
-    ctx.fillRect(0, 0, canvas.width, canvas.height);
-    ctx.strokeStyle = '#fff';
-    ctx.lineWidth = 2;
-
-    const centerX1 = canvas.width / 3;
-    const centerY1 = canvas.height / 2;
-    const radius1 = 80;
-
-    const centerX2 = (2 * canvas.width) / 3 + 50;
-    const centerY2 = canvas.height / 2;
-    const radius2 = 50;
-
-    let circleProgress = 0;
-
-    function drawCircle1() {
-        ctx.beginPath();
-        ctx.arc(centerX1, centerY1, radius1, 0, circleProgress * Math.PI * 2);
-        ctx.stroke();
-        if (circleProgress < 1) {
-            circleProgress += 0.02;
-            requestAnimationFrame(drawCircle1);
-        } else {
-            circleProgress = 0;
-            drawCircle2();
-        }
-    }
-
-    function drawCircle2() {
-        ctx.beginPath();
-        ctx.arc(centerX2, centerY2, radius2, 0, circleProgress * Math.PI * 2);
-        ctx.stroke();
-        if (circleProgress < 1) {
-            circleProgress += 0.02;
-            requestAnimationFrame(drawCircle2);
-        } else {
-            drawDashedLine(centerX1, centerY1, centerX2, centerY2, labelPoints);
-        }
-    }
-
-    function drawDashedLine(x1, y1, x2, y2, callback) {
-        let dashProgress = 0;
-        ctx.setLineDash([]);
-        function draw() {
-            ctx.beginPath();
-            ctx.moveTo(x1, y1);
-            ctx.lineTo(x1 + dashProgress * (x2 - x1), y1 + dashProgress * (y2 - y1));
-            ctx.stroke();
-            dashProgress += 0.02;
-            if (dashProgress <= 1) {
-                requestAnimationFrame(draw);
-            } else {
-                ctx.setLineDash([]);
-                if (callback) callback();
-            }
-        }
-        draw();
-    }
-
-    function labelPoints() {
-        ctx.fillStyle = '#ff8000';
-        ctx.font = '20px Estedad';
-        ctx.fillText('O', centerX1 - 10, centerY1 + 25);
-        ctx.fillText("O'", centerX2 - 10, centerY2 + 25);
-        ctx.fillText("T", centerX1 - radius1 + 90, centerY1 - radius1 - 5);
-        ctx.fillText("T'", centerX2 + radius2 - 50, centerY2 - radius2 - 5);
-        ctx.fillText("A", centerX1 - 10, centerY1 - 30);
-
-        ctx.beginPath();
-        ctx.arc(centerX1, centerY1, 5, 0, Math.PI * 2);
-        ctx.fill();
-
-        ctx.beginPath();
-        ctx.arc(centerX2, centerY2, 5, 0, Math.PI * 2);
-        ctx.fill();
-
-        animateCommonTangents();
-    }
-
-function animateCommonTangents() {
-    const tangents = [
-        { x1: centerX1 - radius1 + 90, y1: centerY1 - radius1, x2: centerX2 + radius2 - 40, y2: centerY2 - radius2, color: '#ff8000', dashed: false },
-        { x1: centerX1, y1: centerY1, x2: centerX1 - radius1 + 90, y2: centerY1 - radius1, color: '#fff', dashed: false },
-        { x1: centerX2, y1: centerY2, x2: centerX2 + radius2 - 45, y2: centerY2 - radius2, color: '#fff', dashed: false },
-        { x1: centerX2, y1: centerY2, x2: centerX1 , y2: centerY1 - 30, color: '#ff8000', dashed: true },
-    ];
-
-    let tangentIndex = 0;
-
-    function drawTangent() {
-        if (tangentIndex >= tangents.length) {
-            const proof = document.getElementById('proof2');
-            const text = 'AT ⊥ TT′ , O′T′ ⊥ TT′ ⇒ AT ‖ O′T′<br>⇒ TT′O′A متوازی الاضلاع , T = T′ = 90<br>⇒ TT′O′A مستطیل ⇒ TT′ = O′A و AT = O′T′<br>⇒ OO′² = OA² + AO′ ⇒ d² = (r-r′)² + TT′²<br>⇒ TT′ = √d²-(r-r′)² ';
-            typeText(proof, text, 50);
-            return;
-        }
-
-        const { x1, y1, x2, y2, color, dashed } = tangents[tangentIndex];
-        let progress = 0;
-
-        function animateLine() {
-            ctx.strokeStyle = color;
-            ctx.setLineDash(dashed ? [5, 5] : []);
-            ctx.beginPath();
-            ctx.moveTo(x1, y1);
-            ctx.lineTo(x1 + progress * (x2 - x1), y1 + progress * (y2 - y1));
-            ctx.stroke();
-
-            progress += 0.02;
-            if (progress <= 1) {
-                requestAnimationFrame(animateLine);
-            } else {
-                tangentIndex++;
-                drawTangent();
-            }
-        }
-
-        animateLine();
-    }
-
-    drawTangent();
-}
-
-    drawCircle1();
+    commonTangentScene(false, 'AT ⊥ TT′ , O′T′ ⊥ TT′ ⇒ AT ‖ O′T′\nروی OT نقطه A را طوری می‌گیریم که AT = O′T′ = r′\nپس TT′O′A مستطیل است ⇒ O′A = TT′ , OA = r − r′\nΔOAO′: OO′² = OA² + AO′² ⇒ d² = (r − r′)² + TT′²\n⇒ TT′ = √(d² − (r − r′)²)');
 }
 
 function showLengthofthecommoninternaltangent() {
-    document.getElementById('menu-2').style.display = 'none';
-    document.getElementById('proof-section2').style.display = 'block';
-    document.getElementById('proof2').innerHTML = '';
-
-    drawLengthofthecommoninternaltangent();
+    commonTangentScene(true, 'O′T′ ⊥ TT′ , AT ⊥ TT′ ⇒ AT ‖ O′T′\nامتداد OT را به اندازه r′ ادامه می‌دهیم تا نقطه A ⇒ AT = O′T′ = r′\nپس TT′O′A مستطیل است ⇒ O′A = TT′ , OA = r + r′\nΔOAO′: OO′² = OA² + AO′² ⇒ d² = (r + r′)² + TT′²\n⇒ TT′ = √(d² − (r + r′)²)');
 }
 
-function drawLengthofthecommoninternaltangent() {
-    const canvas = document.getElementById('canvas2');
-    const ctx = canvas.getContext('2d');
-
-    ctx.clearRect(0, 0, canvas.width, canvas.height);
-    ctx.fillStyle = '#000';
-    ctx.fillRect(0, 0, canvas.width, canvas.height);
-    ctx.strokeStyle = '#fff';
-    ctx.lineWidth = 2;
-
-    const centerX1 = canvas.width / 3;
-    const centerY1 = canvas.height / 2;
-    const radius1 = 80;
-
-    const centerX2 = (2 * canvas.width) / 3 + 50;
-    const centerY2 = canvas.height / 2;
-    const radius2 = 50;
-
-    let circleProgress = 0;
-
-    function drawCircle1() {
-        ctx.beginPath();
-        ctx.arc(centerX1, centerY1, radius1, 0, circleProgress * Math.PI * 2);
-        ctx.stroke();
-        if (circleProgress < 1) {
-            circleProgress += 0.02;
-            requestAnimationFrame(drawCircle1);
-        } else {
-            circleProgress = 0;
-            drawCircle2();
-        }
-    }
-
-    function drawCircle2() {
-        ctx.beginPath();
-        ctx.arc(centerX2, centerY2, radius2, 0, circleProgress * Math.PI * 2);
-        ctx.stroke();
-        if (circleProgress < 1) {
-            circleProgress += 0.02;
-            requestAnimationFrame(drawCircle2);
-        } else {
-            drawDashedLine(centerX1, centerY1, centerX2, centerY2, labelPoints);
-        }
-    }
-
-    function drawDashedLine(x1, y1, x2, y2, callback) {
-        let dashProgress = 0;
-        ctx.setLineDash([]);
-        function draw() {
-            ctx.beginPath();
-            ctx.moveTo(x1, y1);
-            ctx.lineTo(x1 + dashProgress * (x2 - x1), y1 + dashProgress * (y2 - y1));
-            ctx.stroke();
-            dashProgress += 0.02;
-            if (dashProgress <= 1) {
-                requestAnimationFrame(draw);
-            } else {
-                ctx.setLineDash([]);
-                if (callback) callback();
-            }
-        }
-        draw();
-    }
-
-    function labelPoints() {
-        ctx.fillStyle = '#ff8000';
-        ctx.font = '20px Estedad';
-        ctx.fillText('O', centerX1 - 10, centerY1 + 25);
-        ctx.fillText("O'", centerX2 - 10, centerY2 + 25);
-        ctx.fillText("T", centerX1 + radius1 - 40, centerY1 - radius1 + 35);
-        ctx.fillText("T'", centerX2 + radius2 - 95, centerY2 + radius2 - 20);
-        ctx.fillText("A", centerX2 + radius2 - 137, centerY2 - radius2 - 37);
-
-        ctx.beginPath();
-        ctx.arc(centerX1, centerY1, 5, 0, Math.PI * 2);
-        ctx.fill();
-
-        ctx.beginPath();
-        ctx.arc(centerX2, centerY2, 5, 0, Math.PI * 2);
-        ctx.fill();
-
-        animateCommonTangents();
-    }
-
-function animateCommonTangents() {
-    const tangents = [
-        { x1: centerX1 + radius1 - 20, y1: centerY1 - radius1 +25, x2: centerX2 + radius2 - 85, y2: centerY2 + radius2 - 10, color: '#ff8000', dashed: false },
-        { x1: centerX1, y1: centerY1, x2: centerX1 + radius1 + 20, y2: centerY1 - radius1 - 5, color: '#fff', dashed: false },
-        { x1: centerX2, y1: centerY2, x2: centerX2 + radius2 - 137, y2: centerY2 - radius2 - 37, color: '#ff8000', dashed: true },
-        { x1: centerX2, y1: centerY2, x2: centerX2 - 40 , y2: centerY1 +38, color: '#fff', dashed: false },
-    ];
-
-    let tangentIndex = 0;
-
-    function drawTangent() {
-        if (tangentIndex >= tangents.length) {
-            const proof = document.getElementById('proof2');
-            const text = 'O′T′ ⊥ TT′ , AT ⊥ TT′ ⇒ AT ‖ O′T′ و O′A′ ‖ TT′<br>⇒ TT′O′A متوازی الاضلاع , T = T′ = 90<br>⇒ TT′O′A مستطیل ⇒ O′T′ = r′ = AT و O′A = TT′<br>ΔOAO′: OO′² = OA² + AO′² ⇒ d² = (r-r′)² + TT′²<br>⇒ TT′ = √d²-(r+r′)² ';
-            typeText(proof, text, 50);
-            return;
-        }
-
-        const { x1, y1, x2, y2, color, dashed } = tangents[tangentIndex];
-        let progress = 0;
-
-        function animateLine() {
-            ctx.strokeStyle = color;
-            ctx.setLineDash(dashed ? [5, 5] : []);
-            ctx.beginPath();
-            ctx.moveTo(x1, y1);
-            ctx.lineTo(x1 + progress * (x2 - x1), y1 + progress * (y2 - y1));
-            ctx.stroke();
-
-            progress += 0.02;
-            if (progress <= 1) {
-                requestAnimationFrame(animateLine);
-            } else {
-                tangentIndex++;
-                drawTangent();
-            }
-        }
-
-        animateLine();
-    }
-
-    drawTangent();
-}
-
-    drawCircle1();
-}
-
-function goBackToMenu3() {
-    document.getElementById('proof-section3').style.display = 'none';
-    document.getElementById('menu-3').style.display = 'flex';
-}
-
+// ---------- Lesson 3 ----------
 function showInscribedPolygon() {
-    document.getElementById('menu-3').style.display = 'none';
-    document.getElementById('proof-section3').style.display = 'block';
-    document.getElementById('proof3').innerHTML = '';
-
-    drawInscribedPolygon();
+    const R = 140, [A, B, Cc, D] = [30, 120, 225, 324].map(a => polar(O, R, a)), M = inter(A, Cc, B, D);
+    scene([
+        circ(O, R), poly([A, B, Cc, D]), seg(A, Cc, { dash: 1 }), seg(B, D, { dash: 1 }),
+        dots(M), lab('M', P(M.x + 18, M.y - 10)), center(), labels({ A, B, C: Cc, D }, O),
+    ], 'چهارضلعی محاطی ABCD:\n∠A + ∠C = ∠B + ∠D = 180°\nMA × MC = MB × MD');
 }
 
-function drawInscribedPolygon() {
-    const canvas = document.getElementById('canvas3');
-    const ctx = canvas.getContext('2d');
-
-    ctx.clearRect(0, 0, canvas.width, canvas.height);
-    ctx.fillStyle = '#000';
-    ctx.fillRect(0, 0, canvas.width, canvas.height);
-    ctx.strokeStyle = '#fff';
-    ctx.lineWidth = 2;
-
-    const centerX = canvas.width / 2;
-    const centerY = canvas.height / 2;
-    const radius = 100;
-
-    let circleProgress = 0;
-
-    function drawCircle() {
-        ctx.beginPath();
-        ctx.arc(centerX, centerY, radius, 0, circleProgress * Math.PI * 2);
-        ctx.stroke();
-        if (circleProgress < 1) {
-            circleProgress += 0.02;
-            requestAnimationFrame(drawCircle);
-        } else {
-            drawPolygonEdges();
-        }
-    }
-
-    function drawPolygonEdges() {
-        const points = [
-            { x: centerX + radius * Math.cos(Math.PI / 6), y: centerY - radius * Math.sin(Math.PI / 6) },
-            { x: centerX - radius * Math.cos(Math.PI / 3), y: centerY - radius * Math.sin(Math.PI / 3) },
-            { x: centerX - radius * Math.cos(Math.PI / 4), y: centerY + radius * Math.sin(Math.PI / 4) },
-            { x: centerX + radius * Math.cos(Math.PI / 5), y: centerY + radius * Math.sin(Math.PI / 5) },
-        ];
-
-        let edgeIndex = 0;
-
-        function animateEdge() {
-            if (edgeIndex >= points.length) {
-                drawDiagonals(points);
-                return;
-            }
-
-            const startPoint = points[edgeIndex];
-            const endPoint = points[(edgeIndex + 1) % points.length];
-            let progress = 0;
-
-            function drawEdge() {
-                ctx.strokeStyle = '#fff';
-                ctx.beginPath();
-                ctx.moveTo(startPoint.x, startPoint.y);
-                ctx.lineTo(
-                    startPoint.x + progress * (endPoint.x - startPoint.x),
-                    startPoint.y + progress * (endPoint.y - startPoint.y)
-                );
-                ctx.stroke();
-
-                progress += 0.02;
-                if (progress <= 1) {
-                    requestAnimationFrame(drawEdge);
-                } else {
-                    edgeIndex++;
-                    animateEdge();
-                }
-            }
-
-            drawEdge();
-        }
-
-        animateEdge();
-    }
-
-    function drawDiagonals(points) {
-        let diagonalIndex = 0;
-        const diagonals = [
-            [points[0], points[2]],
-            [points[1], points[3]]
-        ];
-
-        function animateDiagonal() {
-            if (diagonalIndex >= diagonals.length) {
-                labelPoints(points);
-                return;
-            }
-
-            const [startPoint, endPoint] = diagonals[diagonalIndex];
-            let progress = 0;
-
-            function drawDiagonal() {
-                ctx.setLineDash([5, 5]);
-                ctx.strokeStyle = '#fff';
-                ctx.beginPath();
-                ctx.moveTo(startPoint.x, startPoint.y);
-                ctx.lineTo(
-                    startPoint.x + progress * (endPoint.x - startPoint.x),
-                    startPoint.y + progress * (endPoint.y - startPoint.y)
-                );
-                ctx.stroke();
-
-                progress += 0.02;
-                if (progress <= 1) {
-                    requestAnimationFrame(drawDiagonal);
-                } else {
-                    ctx.setLineDash([]);
-                    diagonalIndex++;
-                    animateDiagonal();
-                }
-            }
-
-            drawDiagonal();
-        }
-
-        animateDiagonal();
-    }
-
-    function labelPoints(points) {
-        const labels = ['A', 'B', 'C', 'D'];
-        ctx.fillStyle = '#ff8000';
-        ctx.font = '20px Estedad';
-
-        points.forEach((point, index) => {
-            ctx.fillText(labels[index], point.x - 10, point.y - 10);
-        });
-
-        ctx.fillText('O', centerX - 10, centerY + 25);
-        ctx.beginPath();
-        ctx.arc(centerX, centerY, 5, 0, Math.PI * 2);
-        ctx.fill();
-
-        const M = { x: centerX + 26, y: centerY - 5 };
-        ctx.fillText('M', M.x - 10, M.y - 10);
-        ctx.beginPath();
-        ctx.arc(M.x, M.y, 5, 0, Math.PI * 2);
-        ctx.fill();
-
-        Proof();
-    }
-
-    function Proof() {
-        const proof = document.getElementById('proof3');
-        const text = '∠A + ∠C = ∠B + ∠D = 180<br>MA × MC = MB × MD';
-        typeText(proof, text, 50);
-    }
-
-    drawCircle();
+function showCircumscribedPolygon() {
+    const O = P(200, 200), r = 110, ts = [80, 150, 220, 290, 350];
+    const V = tangentPolygon(O, r, ts), H = ts.map(a => polar(O, r, a));
+    scene([
+        circ(O, r), poly(V),
+        H.map(h => seg(O, h, { dash: 1 })), V.map(v => seg(O, v, { dash: 1, c: 'accent' })),
+        dots(O, ...H), labels({ A: V[0], B: V[1], C: V[2], D: V[3], E: V[4] }, O), lab('O', P(200, 222)),
+    ], 'دایره بر همه اضلاع مماس است، پس فاصله O از همه اضلاع برابر r است.\nهر نقطه روی نیمساز یک زاویه، از دو ضلع آن به یک فاصله است.\nپس O روی نیمساز همه زاویه‌ها قرار دارد.\nنتیجه: چندضلعی محیطی است ⇔ نیمسازهای زاویه‌هایش همرس باشند.');
 }
 
+function showTriangleCircles() {
+    const O = P(200, 200), R = 150;
+    const A = polar(O, R, 100), B = polar(O, R, 215), Cc = polar(O, R, 330);
+    const a = dist(B, Cc), b = dist(Cc, A), c = dist(A, B), s = a + b + c;
+    const I = P((a * A.x + b * B.x + c * Cc.x) / s, (a * A.y + b * B.y + c * Cc.y) / s), r = dist(I, foot(I, B, Cc));
+    scene([
+        poly([A, B, Cc]),
+        [mid(A, B), mid(B, Cc), mid(Cc, A)].map(m => seg(O, m, { dash: 1 })), circ(O, R),
+        [A, B, Cc].map(v => seg(v, I, { dash: 1, c: 'accent' })), circ(I, r, { c: 'accent' }),
+        dots(O, I), labels({ A, B, C: Cc }, O), lab('O', P(O.x + 18, O.y + 4)), lab('I', P(I.x - 16, I.y + 10)),
+    ], 'نقطه O محل همرسی عمودمنصف‌هاست:\nOA = OB = OC = R\nپس دایره به مرکز O و شعاع R از سه رأس می‌گذرد و مثلث محاطی است.\nنقطه I محل همرسی نیمسازهاست، پس فاصله I از سه ضلع برابر r است.\nپس دایره به مرکز I و شعاع r بر سه ضلع مماس است و مثلث محیطی است.');
+}
+
+function showCyclicQuad() {
+    const O = P(200, 200), R = 140;
+    const [A, B, Cc, D] = [110, 200, 290, 20].map(a => polar(O, R, a));
+    scene([
+        circ(O, R), poly([A, B, Cc, D]), seg(B, D, { dash: 1 }),
+        dots(O), labels({ A, B, C: Cc, D }, O), lab('O', P(200, 222)),
+    ], 'طبق قضیه زاویه محاطی:\n∠A = ∿BCD / 2 , ∠C = ∿BAD / 2\n∠A + ∠C = (∿BCD + ∿BAD) / 2 = 360° / 2 = 180°\nبه همین ترتیب: ∠B + ∠D = 180°\nعکس: اگر زاویه‌های مقابل مکمل باشند، چهارضلعی محاطی است.');
+}
+
+function showTangentialQuad() {
+    const O = P(200, 200), r = 90, ts = [60, 150, 235, 310];
+    const [A, B, Cc, D] = tangentPolygon(O, r, ts), [Q, M, N, Pt] = ts.map(a => polar(O, r, a));
+    scene([
+        circ(O, r), poly([A, B, Cc, D]), [M, N, Pt, Q].map(t => seg(O, t, { dash: 1 })),
+        dots(O, M, N, Pt, Q), labels({ A, B, C: Cc, D, M, N, P: Pt, Q }, O), lab('O', P(200, 222)),
+    ], 'مماس‌های رسم‌شده از یک نقطه برابرند:\nAM = AQ , BM = BN , CN = CP , DP = DQ\nAB + CD = AM + BM + CP + DP\nAD + BC = AQ + DQ + BN + CN\n⇒ AB + CD = AD + BC');
+}
+
+function showRegularPolygon() {
+    const O = P(200, 205), R = 150, V = [0, 1, 2, 3, 4].map(k => polar(O, R, 90 + 72 * k));
+    scene([
+        poly(V), circ(O, R), V.map(v => seg(O, v, { dash: 1 })),
+        circ(O, R * Math.cos(Math.PI / 5), { c: 'accent' }), seg(O, mid(V[0], V[1]), { dash: 1, c: 'accent' }),
+        dots(O), labels({ A: V[0], B: V[1], C: V[2], D: V[3], E: V[4] }, O), lab('O', P(200, 228)),
+    ], 'نیمسازهای ∠A و ∠B در O همرس‌اند:\n∠OAB = ∠OBA ⇒ OA = OB\nطبق حالت (ض ز ض): ΔOAB ≅ ΔOBC ⇒ OB = OC\nبه همین ترتیب O از همه رأس‌ها به یک فاصله است، پس مرکز دایره محیطی است.\nاضلاع برابرند و وترهای برابر از مرکز به یک فاصله‌اند، پس O مرکز دایره محاطی هم هست.\nنتیجه: هر چندضلعی منتظم هم محاطی و هم محیطی است.');
+}
+
+function showBicentricTrapezoid() {
+    const a = 240, b = 120, h = Math.sqrt(a * b), yt = 200 - h / 2, yb = 200 + h / 2;
+    const A = P(200 - b / 2, yt), B = P(200 + b / 2, yt), Cc = P(200 + a / 2, yb), D = P(200 - a / 2, yb), H = P(A.x, yb);
+    const y0 = ((a / 2) ** 2 - (b / 2) ** 2 + yb * yb - yt * yt) / (2 * (yb - yt)), Oc = P(200, y0);
+    scene([
+        poly([A, B, Cc, D]), circ(P(200, 200), h / 2, { c: 'accent' }), circ(Oc, dist(Oc, A)), seg(A, H, { dash: 1 }),
+        dots(H), labels({ A, B, C: Cc, D }, P(200, 200)), lab('H', P(H.x, H.y + 18)),
+    ], 'فرض: AB = b , CD = a , AD = BC\nAB ‖ CD ⇒ ∠A + ∠D = 180°\nساق‌ها برابرند ⇒ ∠C = ∠D ⇒ ∠A + ∠C = 180°\nپس ذوزنقه محاطی است.\nچون محیطی است: AB + CD = AD + BC ⇒ AD = (a + b) / 2\nDH = (a − b) / 2 ⇒ AH² = AD² − DH² = ab\n⇒ h = √ab , r = h / 2 = √ab / 2');
+}
+
+function showExcircle() {
+    const A = P(200, 30), B = P(145, 140), Cc = P(255, 140);
+    const a = dist(B, Cc), b = dist(Cc, A), c = dist(A, B), s = -a + b + c;
+    const I = P((-a * A.x + b * B.x + c * Cc.x) / s, (-a * A.y + b * B.y + c * Cc.y) / s);
+    const M = foot(I, B, Cc), T = foot(I, A, B), T2 = foot(I, A, Cc);
+    scene([
+        poly([A, B, Cc]), seg(B, T), seg(Cc, T2), circ(I, dist(I, M), { c: 'accent' }),
+        seg(A, I, { dash: 1, c: 'accent' }), [M, T, T2].map(t => seg(I, t, { dash: 1 })),
+        dots(I, M, T, T2), labels({ A, B, C: Cc, T, 'T′': T2 }, P(200, 120)), lab('M', P(M.x + 14, M.y - 12)), lab('Iₐ', P(I.x + 22, I.y)),
+    ], 'مماس‌های رسم‌شده از یک نقطه برابرند:\nAT = AT′ , BT = BM , CT′ = CM\nAT + AT′ = AB + BM + AC + CM = AB + BC + AC = 2p\n⇒ AT = AT′ = p\nمرکز Iₐ محل همرسی نیمساز داخلی A و نیمسازهای خارجی B و C است.');
+}
+
+function showOctagonFromSquare() {
+    const lo = 60, hi = 340, x = (hi - lo) / (2 + Math.SQRT2);
+    const sq = [P(lo, lo), P(hi, lo), P(hi, hi), P(lo, hi)];
+    const oct = [P(lo + x, lo), P(hi - x, lo), P(hi, lo + x), P(hi, hi - x), P(hi - x, hi), P(lo + x, hi), P(lo, hi - x), P(lo, lo + x)];
+    scene([
+        poly(sq, { dash: 1 }), poly(oct, { c: 'accent' }),
+        lab('x', P(lo + x / 2, lo - 16)), lab('x', P(lo - 16, lo + x / 2)), lab('x√2', P(lo + x / 2 + 22, lo + x / 2 + 22)), lab('a', P(200, hi + 22)),
+    ], 'از هر گوشه مربع، مثلث قائم‌الزاویه متساوی‌الساقین با ساق x جدا می‌کنیم.\nضلع مورب هشت‌ضلعی، وتر این مثلث است: x√2\nضلع هشت‌ضلعی روی ضلع مربع: a − 2x\na − 2x = x√2 ⇒ x = a / (2 + √2)\nپس ضلع هشت‌ضلعی منتظم برابر a(√2 − 1) است.');
+}
+
+function showHexagonTriangle() {
+    const O = P(200, 200), R = 150, V = [180, 120, 60, 0, 300, 240].map(a => polar(O, R, a));
+    const [A, B, Cc, D, E, F] = V;
+    scene([
+        circ(O, R), poly(V), seg(O, A), seg(O, B), seg(A, D, { dash: 1 }), poly([A, Cc, E], { c: 'accent' }),
+        dots(O), labels({ A, B, C: Cc, D, E, F }, O), lab('O', P(200, 222)),
+    ], '∠AOB = 360° / 6 = 60° , OA = OB = R\nپس مثلث OAB متساوی‌الاضلاع است: AB = R\nچون AD قطر است: ∠ACD = 90°\nAC² = AD² − CD² = 4R² − R² = 3R²\nپس ضلع مثلث متساوی‌الاضلاع ACE برابر R√3 است.');
+}
+
+route();
